@@ -14,6 +14,7 @@ test('serializa tema, catálogo y opciones de tipografía en el archivo de confi
     fontFamily: 'fira-code',
     fontSize: 14,
     blockTelemetry: false,
+    workspaceOverlay: true,
   });
 });
 
@@ -28,6 +29,7 @@ test('acepta configuraciones heredadas asignando fuente y tamaño por defecto', 
     fontFamily: 'jetbrains-mono',
     fontSize: 12,
     blockTelemetry: false,
+    workspaceOverlay: true,
   });
 });
 
@@ -48,6 +50,7 @@ test('sanea fuentes desconocidas y tamaños de fuente fuera de rango', () => {
     fontFamily: 'jetbrains-mono',
     fontSize: 28,
     blockTelemetry: false,
+    workspaceOverlay: true,
   });
 });
 
@@ -71,4 +74,28 @@ test('lee si se bloquea la telemetría y solo acepta true', () => {
     false,
   );
   assert.equal(parseConfigFile(JSON.stringify(base))?.blockTelemetry, false);
+});
+
+test('habilita el aviso de workspace por defecto y solo lo desactiva con false explícito', () => {
+  const catalog = createWorkspaceCatalog();
+  catalog.activeId = null;
+  const base = { version: 1, theme: 'cyan', workspaceCatalog: catalog };
+
+  assert.equal(parseConfigFile(JSON.stringify(base))?.workspaceOverlay, true);
+  assert.equal(
+    parseConfigFile(JSON.stringify({ ...base, workspaceOverlay: true }))?.workspaceOverlay,
+    true,
+  );
+  assert.equal(
+    parseConfigFile(JSON.stringify({ ...base, workspaceOverlay: 'no' }))?.workspaceOverlay,
+    true,
+  );
+  assert.equal(
+    parseConfigFile(JSON.stringify({ ...base, workspaceOverlay: 0 }))?.workspaceOverlay,
+    true,
+  );
+  assert.equal(
+    parseConfigFile(JSON.stringify({ ...base, workspaceOverlay: false }))?.workspaceOverlay,
+    false,
+  );
 });

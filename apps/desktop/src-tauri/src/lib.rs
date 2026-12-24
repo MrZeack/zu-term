@@ -160,6 +160,9 @@ pub fn run() {
                     app.state::<system_overlay::FocusedWindows>().set(&label, true);
                 }
             }
+            app.state::<system_overlay::FocusedWindows>().set_enabled(
+                app.state::<workspace_store::ConfigStore>().workspace_overlay_enabled(),
+            );
             if let Err(error) = system_overlay::start(app.handle().clone()) {
                 diagnostics::error("system-overlay", &format!("No se pudo iniciar: {error}"));
             }
@@ -171,6 +174,7 @@ pub fn run() {
             workspace_store::config_import,
             workspace_store::settings_save,
             telemetry::telemetry_block_set,
+            workspace_store::workspace_overlay_set,
             workspace_store::workspace_save,
             workspace_store::workspace_delete,
             workspace_lock::workspace_lock_acquire,

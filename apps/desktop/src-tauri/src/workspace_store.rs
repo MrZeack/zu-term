@@ -14,6 +14,7 @@ use crate::config::{
 use crate::workspace_lock::{WorkspaceLocks, validate_workspace_id};
 
 pub const WORKSPACES_UPDATED_EVENT: &str = "zu-term://workspaces-updated";
+pub const WORKSPACE_OVERLAY_CHANGED_EVENT: &str = "zu-term://workspace-overlay-changed";
 const LOCK_FILE_NAME: &str = "config.json.lock";
 const MAX_WORKSPACES: usize = 24;
 const MAX_WORKSPACE_BYTES: usize = 1 << 20;
@@ -204,6 +205,23 @@ impl ConfigStore {
         })
     }
 
+    /// Whether the non-blocking workspace overlay is shown when a window is not
+    /// actively selected. On by default when the file is missing or unreadable.
+    pub fn workspace_overlay_enabled(&self) -> bool {
+        self.locked(|| read_config_in(&self.directory))
+            .ok()
+            .flatten()
+            .and_then(|raw| parse_config(&raw))
+            .is_none_or(|config| config.get("workspaceOverlay") != Some(&json!(false)))
+    }
+
+    pub fn set_workspace_overlay(&self, enabled: bool) -> Result<bool, String> {
+        self.update(|config| {
+            config.insert("workspaceOverlay".into(), json!(enabled));
+            Ok(true)
+        })
+    }
+
     pub fn save_workspace(
         &self,
         locks: &WorkspaceLocks,
@@ -317,6 +335,19 @@ pub async fn settings_save(
     font_size: u64,
 ) -> Result<(), String> {
     store.save_settings(&theme, &font_family, font_size).map(|_| ())
+}
+
+#[command]
+pub async fn workspace_overlay_set(
+    app: AppHandle,
+    store: State<'_, ConfigStore>,
+    focused_windows: State<'_, crate::system_overlay::FocusedWindows>,
+    enabled: bool,
+) -> Result<(), String> {
+    store.set_workspace_overlay(enabled)?;
+    focused_windows.set_enabled(enabled);
+    let _ = app.emit(WORKSPACE_OVERLAY_CHANGED_EVENT, enabled);
+    Ok(())
 }
 
 #[command]
@@ -490,6 +521,22 @@ mod tests {
         assert!(f.store.blocks_telemetry(), "saving other settings keeps it");
         f.store.set_block_telemetry(false).unwrap();
         assert!(!f.store.blocks_telemetry());
+    }
+
+    #[test]
+    fn workspace_overlay_is_on_until_disabled_and_keeps_other_settings() {
+        let f = Fixture::new("workspace-overlay");
+        assert!(f.store.workspace_overlay_enabled());
+        f.store.save_settings("mint", "fira-code", 14).unwrap();
+
+        assert_eq!(f.store.set_workspace_overlay(false), Ok(true));
+        assert!(!f.store.workspace_overlay_enabled());
+        assert_eq!(f.config()["theme"], json!("mint"));
+
+        f.store.save_settings("cyan", "fira-code", 14).unwrap();
+        assert!(!f.store.workspace_overlay_enabled(), "saving other settings keeps it");
+        f.store.set_workspace_overlay(true).unwrap();
+        assert!(f.store.workspace_overlay_enabled());
     }
 
     #[test]

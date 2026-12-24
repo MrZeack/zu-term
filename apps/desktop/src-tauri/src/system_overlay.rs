@@ -75,18 +75,33 @@ pub fn is_system_overlay_active(windows: &[SystemWindowInfo], screen_count: usiz
     dock_layer_20_count > screen_count.max(1)
 }
 
-/// Tracks which Zu Term windows currently report focus so the macOS watcher
-/// sleeps with zero CPU usage while every window is unfocused.
+struct WatchState {
+    focused: HashSet<String>,
+    enabled: bool,
+}
+
+impl Default for WatchState {
+    fn default() -> Self {
+        Self { focused: HashSet::new(), enabled: true }
+    }
+}
+
+/// Tracks which Zu Term windows currently report focus and whether the overlay
+/// is enabled so the macOS watcher sleeps with zero CPU usage when idle.
 #[derive(Default)]
 pub struct FocusedWindows {
-    state: Mutex<HashSet<String>>,
+    state: Mutex<WatchState>,
     wake: Condvar,
 }
 
 impl FocusedWindows {
     pub fn set(&self, label: &str, focused: bool) {
         let Ok(mut guard) = self.state.lock() else { return };
-        let changed = if focused { guard.insert(label.to_owned()) } else { guard.remove(label) };
+        let changed = if focused {
+            guard.focused.insert(label.to_owned())
+        } else {
+            guard.focused.remove(label)
+        };
         if focused || changed {
             self.wake.notify_one();
         }
@@ -94,20 +109,31 @@ impl FocusedWindows {
 
     pub fn remove(&self, label: &str) {
         let Ok(mut guard) = self.state.lock() else { return };
-        if guard.remove(label) {
+        if guard.focused.remove(label) {
             self.wake.notify_one();
         }
     }
 
+    pub fn set_enabled(&self, enabled: bool) {
+        let Ok(mut guard) = self.state.lock() else { return };
+        guard.enabled = enabled;
+        self.wake.notify_one();
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn is_enabled(&self) -> bool {
+        self.state.lock().map(|guard| guard.enabled).unwrap_or(false)
+    }
+
     #[cfg(test)]
     pub fn has_any(&self) -> bool {
-        self.state.lock().map(|guard| !guard.is_empty()).unwrap_or(false)
+        self.state.lock().map(|guard| !guard.focused.is_empty()).unwrap_or(false)
     }
 
     #[cfg(target_os = "macos")]
-    pub fn wait_while_empty(&self) {
+    pub fn wait_while_inactive(&self) {
         let Ok(mut guard) = self.state.lock() else { return };
-        while guard.is_empty() {
+        while !guard.enabled || guard.focused.is_empty() {
             let Ok(next) = self.wake.wait(guard) else { return };
             guard = next;
         }
@@ -116,11 +142,11 @@ impl FocusedWindows {
     #[cfg(target_os = "macos")]
     pub fn wait_poll_interval(&self, interval: Duration) -> bool {
         let Ok(guard) = self.state.lock() else { return false };
-        if guard.is_empty() {
+        if !guard.enabled || guard.focused.is_empty() {
             return false;
         }
         let Ok((guard, _)) = self.wake.wait_timeout(guard, interval) else { return false };
-        !guard.is_empty()
+        guard.enabled && !guard.focused.is_empty()
     }
 }
 
@@ -221,7 +247,18 @@ mod macos {
                         thread::sleep(POLL_INTERVAL);
                         continue;
                     };
-                    focused.wait_while_empty();
+                    if !focused.is_enabled() {
+                        if last_emitted {
+                            last_emitted = false;
+                            let _ = app.emit(SYSTEM_OVERLAY_EVENT, false);
+                        }
+                        focused.wait_while_inactive();
+                        continue;
+                    }
+                    focused.wait_while_inactive();
+                    if !focused.is_enabled() {
+                        continue;
+                    }
                     let active = !current_app_is_active()
                         || is_system_overlay_active(
                             &read_onscreen_windows(),
@@ -342,5 +379,22 @@ mod tests {
 
         focused.remove("zu-term-window-1");
         assert!(!focused.has_any());
+    }
+
+    #[test]
+    fn focused_windows_defaults_enabled_and_toggles_without_losing_labels() {
+        let focused = FocusedWindows::default();
+        assert!(focused.is_enabled());
+
+        focused.set("main", true);
+        assert!(focused.has_any());
+
+        focused.set_enabled(false);
+        assert!(!focused.is_enabled());
+        assert!(focused.has_any(), "disabling must preserve tracked focused labels");
+
+        focused.set_enabled(true);
+        assert!(focused.is_enabled());
+        assert!(focused.has_any());
     }
 }

@@ -39,6 +39,7 @@ export function parseConfigFile(raw: string | null): {
   fontFamily: TerminalFontId;
   fontSize: number;
   blockTelemetry: boolean;
+  workspaceOverlay: boolean;
 } | null {
   if (!raw) return null;
   try {
@@ -64,6 +65,7 @@ export function parseConfigFile(raw: string | null): {
       fontFamily,
       fontSize,
       blockTelemetry: record.blockTelemetry === true,
+      workspaceOverlay: record.workspaceOverlay !== false,
     };
   } catch {
     return null;

@@ -29,6 +29,7 @@ import type { AgentProvider } from './features/workspace/agent.ts';
 import {
   configClient,
   TELEMETRY_CHANGED_EVENT,
+  WORKSPACE_OVERLAY_CHANGED_EVENT,
   WORKSPACES_UPDATED_EVENT,
 } from './features/config/config-client.ts';
 import { createConfigFile, parseConfigFile } from './features/config/config.ts';
@@ -141,6 +142,7 @@ const windowFocused = ref(typeof document === 'undefined' ? true : document.hasF
 const pageHidden = ref(typeof document === 'undefined' ? false : document.hidden);
 const systemOverlayActive = ref(false);
 const pointerAwayIdle = ref(false);
+const workspaceOverlayEnabled = ref(true);
 const theme = ref<ThemeName>('cyan');
 const fontFamily = ref<TerminalFontId>(DEFAULT_TERMINAL_FONT_ID);
 const fontSize = ref<number>(DEFAULT_TERMINAL_FONT_SIZE);
@@ -501,6 +503,7 @@ const densityStyle = {
 const unfocusedOverlayDisplay = computed(() => {
   const activePane = store.panes[store.activeId];
   return buildUnfocusedWorkspaceDisplay({
+    enabled: workspaceOverlayEnabled.value,
     focused: windowFocused.value,
     pageHidden: pageHidden.value,
     systemOverlayActive: systemOverlayActive.value,
@@ -519,6 +522,7 @@ let allowWindowClose = false;
 let unlistenClose: (() => void) | undefined;
 let unlistenWindowFocus: UnlistenFn | undefined;
 let unlistenSystemOverlay: UnlistenFn | undefined;
+let unlistenWorkspaceOverlay: UnlistenFn | undefined;
 let unlistenRequestClose: UnlistenFn | undefined;
 let unlistenWorkspaces: UnlistenFn | undefined;
 let unlistenTelemetry: UnlistenFn | undefined;
@@ -985,6 +989,19 @@ function toggleTelemetry() {
   configClient.setTelemetryBlocked(!blockTelemetry.value).catch(report);
 }
 
+function applyWorkspaceOverlayEnabled(enabled: boolean) {
+  workspaceOverlayEnabled.value = enabled;
+  overlayActivity.setEnabled(enabled);
+  if (!enabled) {
+    systemOverlayActive.value = false;
+  }
+}
+
+// Every window updates through WORKSPACE_OVERLAY_CHANGED_EVENT.
+function toggleWorkspaceOverlay() {
+  configClient.setWorkspaceOverlay(!workspaceOverlayEnabled.value).catch(report);
+}
+
 function increaseFontSize() {
   void setFontSize(fontSize.value + 1);
 }
@@ -1103,6 +1120,7 @@ onMounted(async () => {
     fontFamily.value = config?.fontFamily ?? DEFAULT_TERMINAL_FONT_ID;
     fontSize.value = config?.fontSize ?? DEFAULT_TERMINAL_FONT_SIZE;
     blockTelemetry.value = config?.blockTelemetry ?? false;
+    applyWorkspaceOverlayEnabled(config?.workspaceOverlay ?? true);
     document.documentElement.dataset.theme = theme.value;
     home.value = homePath;
     localHost.value = hostname;
@@ -1130,6 +1148,12 @@ onMounted(async () => {
       unlistenTelemetry = await tauriListen<boolean>(TELEMETRY_CHANGED_EVENT, (event) => {
         blockTelemetry.value = event.payload === true;
       });
+      unlistenWorkspaceOverlay = await tauriListen<boolean>(
+        WORKSPACE_OVERLAY_CHANGED_EVENT,
+        (event) => {
+          applyWorkspaceOverlayEnabled(event.payload !== false);
+        },
+      );
       unlistenRemoteStatus = await tauriListen<RemoteStatus>(REMOTE_STATUS_EVENT, (event) => {
         onRemoteStatus(event.payload);
       });
@@ -1317,6 +1341,7 @@ onBeforeUnmount(() => {
   unlistenClose?.();
   unlistenWindowFocus?.();
   unlistenSystemOverlay?.();
+  unlistenWorkspaceOverlay?.();
   unlistenRequestClose?.();
   unlistenWorkspaces?.();
   unlistenTelemetry?.();
@@ -1335,6 +1360,7 @@ onBeforeUnmount(() => {
       :workspace-error="workspaceError"
       :workspace-busy="workspaceOperation.busy"
       :workspace-dirty="workspaceDirty"
+      :workspace-overlay-enabled="workspaceOverlayEnabled"
       :font-family="fontFamily"
       :font-size="fontSize"
       :split-actions="splitActions"
@@ -1347,6 +1373,7 @@ onBeforeUnmount(() => {
       @select-workspace="(id) => void workspaces.restoreWorkspace(id)"
       @delete-workspace="(id) => void workspaces.deleteWorkspace(id)"
       @open-workspace-menu="() => void workspaces.reloadWorkspaces()"
+      @toggle-workspace-overlay="toggleWorkspaceOverlay"
       @update-font-family="setFontFamily"
       @decrease-font-size="decreaseFontSize"
       @increase-font-size="increaseFontSize"

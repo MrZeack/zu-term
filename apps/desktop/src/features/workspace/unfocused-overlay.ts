@@ -8,6 +8,7 @@ export const POINTER_AWAY_TYPING_GRACE_MS = 3_000;
 const MODIFIER_KEYS = new Set(['Control', 'Meta', 'Alt', 'Shift', 'CapsLock']);
 
 export interface WorkspaceOverlaySignals {
+  enabled?: boolean | undefined;
   focused: boolean;
   pageHidden?: boolean | undefined;
   systemOverlayActive?: boolean | undefined;
@@ -51,6 +52,7 @@ const defaultTimers: OverlayActivityTimers<ReturnType<typeof globalThis.setTimeo
 };
 
 export function shouldShowWorkspaceOverlay(signals: WorkspaceOverlaySignals): boolean {
+  if (signals.enabled === false) return false;
   return (
     !signals.focused ||
     Boolean(signals.pageHidden) ||
@@ -70,6 +72,7 @@ export function createOverlayActivityTracker<Handle = ReturnType<typeof globalTh
   const typingGraceMs = options.typingGraceMs ?? POINTER_AWAY_TYPING_GRACE_MS;
   const activeTimers = (options.timers ?? defaultTimers) as OverlayActivityTimers<Handle>;
 
+  let enabled = true;
   let focused = true;
   let pointerInside = true;
   let idle = false;
@@ -90,10 +93,10 @@ export function createOverlayActivityTracker<Handle = ReturnType<typeof globalTh
 
   function schedule(ms: number) {
     clearTimer();
-    if (disposed || !focused || pointerInside) return;
+    if (disposed || !enabled || !focused || pointerInside) return;
     timer = activeTimers.setTimeout(() => {
       timer = undefined;
-      if (!disposed && focused && !pointerInside) emit(true);
+      if (!disposed && enabled && focused && !pointerInside) emit(true);
     }, ms);
   }
 
@@ -104,6 +107,7 @@ export function createOverlayActivityTracker<Handle = ReturnType<typeof globalTh
       emit(false);
     },
     onPointerLeave() {
+      if (!enabled) return;
       const wasInside = pointerInside;
       pointerInside = false;
       if (focused && !idle && (wasInside || timer === undefined)) {
@@ -111,7 +115,7 @@ export function createOverlayActivityTracker<Handle = ReturnType<typeof globalTh
       }
     },
     onKeyActivity(key: string) {
-      if (MODIFIER_KEYS.has(key) || !focused || pointerInside) return;
+      if (!enabled || MODIFIER_KEYS.has(key) || !focused || pointerInside) return;
       emit(false);
       schedule(typingGraceMs);
     },
@@ -119,6 +123,12 @@ export function createOverlayActivityTracker<Handle = ReturnType<typeof globalTh
       focused = nextFocused;
       clearTimer();
       if (nextFocused) pointerInside = true;
+      emit(false);
+    },
+    setEnabled(nextEnabled: boolean) {
+      enabled = nextEnabled;
+      clearTimer();
+      if (nextEnabled) pointerInside = true;
       emit(false);
     },
     dispose() {

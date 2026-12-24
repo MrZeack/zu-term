@@ -9,6 +9,7 @@ const props = defineProps<{
   error?: string | undefined;
   busy: boolean;
   dirty?: boolean;
+  workspaceOverlayEnabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -18,6 +19,7 @@ const emit = defineEmits<{
   delete: [id: string];
   rename: [id: string];
   open: [];
+  toggleWorkspaceOverlay: [];
 }>();
 
 const open = ref(false);
@@ -152,6 +154,26 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOnOutside
         </div>
       </div>
       <p v-else class="workspace-empty">Todavía no hay workspaces guardados.</p>
+      <div class="workspace-popover__footer">
+        <button
+          class="workspace-toggle"
+          type="button"
+          role="switch"
+          :aria-checked="workspaceOverlayEnabled !== false"
+          :disabled="busy"
+          @click="emit('toggleWorkspaceOverlay')"
+        >
+          <span class="workspace-toggle__copy">
+            <strong>Aviso de workspace</strong>
+            <small>Al perder foco o usar Mission Control</small>
+          </span>
+          <span
+            class="workspace-switch"
+            :class="{ on: workspaceOverlayEnabled !== false }"
+            aria-hidden="true"
+          />
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -363,6 +385,103 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOnOutside
 
 .workspace-error {
   color: var(--danger, #ff8c8c);
+}
+
+.workspace-popover__footer {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.workspace-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--text);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+}
+
+.workspace-toggle:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.workspace-toggle:focus-visible {
+  outline: 2px solid var(--accent-alt);
+  outline-offset: 2px;
+}
+
+.workspace-toggle:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.workspace-toggle__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.workspace-toggle__copy strong {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workspace-toggle__copy small {
+  color: var(--muted);
+  font-size: 9.5px;
+}
+
+.workspace-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 17px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--pane-bg);
+  transition:
+    background var(--duration-fast) var(--ease-enter),
+    border-color var(--duration-fast) var(--ease-enter);
+}
+
+.workspace-switch::after {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--muted);
+  content: '';
+  transition:
+    transform var(--duration-fast) var(--ease-enter),
+    background var(--duration-fast) var(--ease-enter);
+}
+
+.workspace-switch.on {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.workspace-switch.on::after {
+  background: var(--accent);
+  transform: translateX(13px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-switch,
+  .workspace-switch::after {
+    transition: none;
+  }
 }
 
 @media (max-width: 680px) {

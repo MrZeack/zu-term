@@ -8,6 +8,7 @@
     "allow-config-import",
     "allow-settings-save",
     "allow-telemetry-block-set",
+    "allow-workspace-overlay-set",
     "allow-workspace-save",
     "allow-workspace-delete",
     "allow-workspace-lock-acquire",

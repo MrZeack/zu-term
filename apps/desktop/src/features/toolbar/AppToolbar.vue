@@ -17,6 +17,7 @@ defineProps<{
   workspaceError: string | undefined;
   workspaceBusy: boolean;
   workspaceDirty?: boolean;
+  workspaceOverlayEnabled?: boolean;
   fontFamily: TerminalFontId;
   fontSize: number;
   splitActions: SplitToolbarAction[];
@@ -32,6 +33,7 @@ const emit = defineEmits<{
   selectWorkspace: [id: string];
   deleteWorkspace: [id: string];
   openWorkspaceMenu: [];
+  toggleWorkspaceOverlay: [];
   updateFontFamily: [id: TerminalFontId];
   decreaseFontSize: [];
   increaseFontSize: [];
@@ -53,12 +55,14 @@ const emit = defineEmits<{
       :error="workspaceError"
       :busy="workspaceBusy"
       :dirty="workspaceDirty"
+      :workspace-overlay-enabled="workspaceOverlayEnabled"
       @save="emit('saveWorkspace')"
       @rename="(id) => emit('renameWorkspace', id)"
       @new="emit('newWorkspace')"
       @select="(id) => emit('selectWorkspace', id)"
       @delete="(id) => emit('deleteWorkspace', id)"
       @open="emit('openWorkspaceMenu')"
+      @toggle-workspace-overlay="emit('toggleWorkspaceOverlay')"
     />
     <nav class="toolbar-actions" aria-label="Acciones de split">
       <button

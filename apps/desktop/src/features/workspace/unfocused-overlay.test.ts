@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { WORKSPACE_OVERLAY_CHANGED_EVENT } from '../config/config-client.ts';
 import {
   buildUnfocusedWorkspaceDisplay,
   createOverlayActivityTracker,
@@ -46,13 +47,23 @@ function createFakeTimers() {
   };
 }
 
-test('SYSTEM_OVERLAY_EVENT coincide con el evento emitido por Rust', async () => {
-  const rustSource = await readFile(
+test('SYSTEM_OVERLAY_EVENT y WORKSPACE_OVERLAY_CHANGED_EVENT coinciden con Rust', async () => {
+  const rustOverlaySource = await readFile(
     new URL('../../../src-tauri/src/system_overlay.rs', import.meta.url),
     'utf8',
   );
   assert.ok(
-    rustSource.includes(`pub const SYSTEM_OVERLAY_EVENT: &str = "${SYSTEM_OVERLAY_EVENT}";`),
+    rustOverlaySource.includes(`pub const SYSTEM_OVERLAY_EVENT: &str = "${SYSTEM_OVERLAY_EVENT}";`),
+  );
+
+  const rustStoreSource = await readFile(
+    new URL('../../../src-tauri/src/workspace_store.rs', import.meta.url),
+    'utf8',
+  );
+  assert.ok(
+    rustStoreSource.includes(
+      `pub const WORKSPACE_OVERLAY_CHANGED_EVENT: &str = "${WORKSPACE_OVERLAY_CHANGED_EVENT}";`,
+    ),
   );
 });
 
@@ -70,6 +81,28 @@ test('shouldShowWorkspaceOverlay y buildUnfocusedWorkspaceDisplay combinan todas
   assert.equal(shouldShowWorkspaceOverlay({ focused: true, pageHidden: true }), true);
   assert.equal(shouldShowWorkspaceOverlay({ focused: true, systemOverlayActive: true }), true);
   assert.equal(shouldShowWorkspaceOverlay({ focused: true, pointerAwayIdle: true }), true);
+  assert.equal(
+    shouldShowWorkspaceOverlay({
+      enabled: false,
+      focused: false,
+      pageHidden: true,
+      systemOverlayActive: true,
+      pointerAwayIdle: true,
+    }),
+    false,
+  );
+
+  const disabledDisplay = buildUnfocusedWorkspaceDisplay({
+    enabled: false,
+    focused: false,
+    pageHidden: true,
+    systemOverlayActive: true,
+    pointerAwayIdle: true,
+    workspaceName: 'zu-term',
+    workspaceDirty: true,
+    paneCount: 2,
+  });
+  assert.equal(disabledDisplay.visible, false);
 
   const hidden = buildUnfocusedWorkspaceDisplay({
     focused: true,
@@ -189,11 +222,31 @@ test('createOverlayActivityTracker gestiona salida del cursor, escritura, modifi
   fake.advance(POINTER_AWAY_DELAY_MS * 2);
   assert.deepEqual(changes, [true, false, true, false, true, false]);
 
+  // Deshabilitar cancela timers, limpia pointerAwayIdle e ignora salida/teclas hasta reactivar.
+  tracker.onPointerLeave();
+  fake.advance(POINTER_AWAY_DELAY_MS);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true]);
+  tracker.setEnabled(false);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true, false]);
+  assert.equal(fake.pendingCount(), 0);
+  tracker.onPointerLeave();
+  tracker.onKeyActivity('x');
+  fake.advance(POINTER_AWAY_DELAY_MS * 2);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true, false]);
+  tracker.setEnabled(true);
+  fake.advance(POINTER_AWAY_DELAY_MS * 2);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true, false]);
+  tracker.onPointerLeave();
+  fake.advance(POINTER_AWAY_DELAY_MS);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true, false, true]);
+  tracker.setEnabled(false);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true, false, true, false]);
+
   // dispose cancela timers pendientes sin emitir.
   tracker.onPointerLeave();
   tracker.dispose();
   fake.advance(POINTER_AWAY_DELAY_MS * 2);
-  assert.deepEqual(changes, [true, false, true, false, true, false]);
+  assert.deepEqual(changes, [true, false, true, false, true, false, true, false, true, false]);
 });
 
 test('UnfocusedWorkspaceOverlay.vue y App.vue integran todas las señales del overlay', async () => {
@@ -202,6 +255,16 @@ test('UnfocusedWorkspaceOverlay.vue y App.vue integran todas las señales del ov
     'utf8',
   );
   const appSource = await readFile(new URL('../../App.vue', import.meta.url), 'utf8');
+  const toolbarSource = await readFile(
+    new URL('../toolbar/AppToolbar.vue', import.meta.url),
+    'utf8',
+  );
+  const menuSource = await readFile(new URL('./WorkspaceMenu.vue', import.meta.url), 'utf8');
+
+  assert.match(menuSource, /role="switch"/);
+  assert.match(menuSource, /toggleWorkspaceOverlay/);
+  assert.match(toolbarSource, /workspaceOverlayEnabled/);
+  assert.match(toolbarSource, /toggleWorkspaceOverlay/);
 
   assert.match(overlaySource, /pointer-events:\s*none/);
   assert.match(overlaySource, /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
@@ -230,5 +293,9 @@ test('UnfocusedWorkspaceOverlay.vue y App.vue integran todas las señales del ov
   assert.match(appSource, /overlayActivity\.dispose\(\)/);
   assert.match(appSource, /unlistenWindowFocus\?\.\(\)/);
   assert.match(appSource, /unlistenSystemOverlay\?\.\(\)/);
+  assert.match(appSource, /WORKSPACE_OVERLAY_CHANGED_EVENT/);
+  assert.match(appSource, /configClient\.setWorkspaceOverlay/);
+  assert.match(appSource, /workspaceOverlayEnabled/);
+  assert.match(appSource, /unlistenWorkspaceOverlay\?\.\(\)/);
   assert.match(appSource, /<UnfocusedWorkspaceOverlay/);
 });
