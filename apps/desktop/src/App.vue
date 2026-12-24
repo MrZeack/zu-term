@@ -114,7 +114,11 @@ import {
   type TelegramStatus,
 } from './features/telegram/telegram.ts';
 import UnfocusedWorkspaceOverlay from './features/workspace/UnfocusedWorkspaceOverlay.vue';
-import { buildUnfocusedWorkspaceDisplay } from './features/workspace/unfocused-overlay.ts';
+import {
+  buildUnfocusedWorkspaceDisplay,
+  createOverlayActivityTracker,
+  SYSTEM_OVERLAY_EVENT,
+} from './features/workspace/unfocused-overlay.ts';
 import { createWorkspaceSession } from './features/workspace/workspace-session.ts';
 import {
   createWorkspaceCatalog,
@@ -134,6 +138,9 @@ const home = ref<string>();
 const localHost = ref<string>();
 const ready = ref(false);
 const windowFocused = ref(typeof document === 'undefined' ? true : document.hasFocus());
+const pageHidden = ref(typeof document === 'undefined' ? false : document.hidden);
+const systemOverlayActive = ref(false);
+const pointerAwayIdle = ref(false);
 const theme = ref<ThemeName>('cyan');
 const fontFamily = ref<TerminalFontId>(DEFAULT_TERMINAL_FONT_ID);
 const fontSize = ref<number>(DEFAULT_TERMINAL_FONT_SIZE);
@@ -439,6 +446,7 @@ const usagePoller = createVisibilityPoller({
 });
 
 function onVisibilityChange() {
+  pageHidden.value = document.hidden;
   statusPoller.onVisibilityChange();
   usagePoller.onVisibilityChange();
 }
@@ -494,6 +502,9 @@ const unfocusedOverlayDisplay = computed(() => {
   const activePane = store.panes[store.activeId];
   return buildUnfocusedWorkspaceDisplay({
     focused: windowFocused.value,
+    pageHidden: pageHidden.value,
+    systemOverlayActive: systemOverlayActive.value,
+    pointerAwayIdle: pointerAwayIdle.value,
     workspaceName: activeWorkspaceName.value,
     workspaceDirty: workspaceDirty.value,
     paneCount: paneCount.value,
@@ -507,6 +518,7 @@ const unfocusedOverlayDisplay = computed(() => {
 let allowWindowClose = false;
 let unlistenClose: (() => void) | undefined;
 let unlistenWindowFocus: UnlistenFn | undefined;
+let unlistenSystemOverlay: UnlistenFn | undefined;
 let unlistenRequestClose: UnlistenFn | undefined;
 let unlistenWorkspaces: UnlistenFn | undefined;
 let unlistenTelemetry: UnlistenFn | undefined;
@@ -820,9 +832,16 @@ const workspaces = createWorkspaceController({
   clearError: () => errorStore.clear(),
 });
 
+const overlayActivity = createOverlayActivityTracker({
+  onChange: (idle) => {
+    pointerAwayIdle.value = idle;
+  },
+});
+
 function setWindowFocused(focused: boolean) {
   const wasFocused = windowFocused.value;
   windowFocused.value = focused;
+  overlayActivity.setFocused(focused);
   if (focused && !wasFocused) {
     void workspaces.reloadWorkspaces();
     void statusPoller.trigger();
@@ -835,6 +854,14 @@ function onWindowFocus() {
 
 function onWindowBlur() {
   setWindowFocused(false);
+}
+
+function onPointerEnterOrMove() {
+  overlayActivity.onPointerInside();
+}
+
+function onPointerLeave() {
+  overlayActivity.onPointerLeave();
 }
 
 async function refreshCloseActiveItems() {
@@ -858,6 +885,7 @@ function openClosePrompt() {
 }
 
 function onKeydown(event: KeyboardEvent) {
+  overlayActivity.onKeyActivity(event.key);
   if (event.key === 'Escape' && closePromptVisible.value) {
     event.preventDefault();
     event.stopPropagation();
@@ -1043,6 +1071,10 @@ onMounted(async () => {
     unlistenWindowFocus = await appWindow.onFocusChanged(({ payload: focused }) => {
       setWindowFocused(focused);
     });
+    setWindowFocused(await appWindow.isFocused().catch(() => windowFocused.value));
+    unlistenSystemOverlay = await tauriListen<boolean>(SYSTEM_OVERLAY_EVENT, (event) => {
+      systemOverlayActive.value = event.payload === true;
+    });
     unlistenRequestClose = await tauriListen('zu-term://request-close', () => {
       sendHeartbeat();
       closePromptVisible.value = true;
@@ -1117,6 +1149,11 @@ onMounted(async () => {
     }
     window.addEventListener('focus', onWindowFocus);
     window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('mouseenter', onPointerEnterOrMove);
+    document.addEventListener('mouseleave', onPointerLeave);
+    window.addEventListener('pointermove', onPointerEnterOrMove, { passive: true });
+    window.addEventListener('pointerdown', onPointerEnterOrMove, { passive: true });
+    window.addEventListener('wheel', onPointerEnterOrMove, { passive: true });
     window.addEventListener('error', onWindowError);
     window.addEventListener('unhandledrejection', onUnhandledRejection);
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -1265,14 +1302,21 @@ onBeforeUnmount(() => {
   }
   statusPoller.stop();
   usagePoller.stop();
+  overlayActivity.dispose();
   document.removeEventListener('visibilitychange', onVisibilityChange);
+  document.removeEventListener('mouseenter', onPointerEnterOrMove);
+  document.removeEventListener('mouseleave', onPointerLeave);
   window.removeEventListener('keydown', onKeydown, true);
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('blur', onWindowBlur);
+  window.removeEventListener('pointermove', onPointerEnterOrMove);
+  window.removeEventListener('pointerdown', onPointerEnterOrMove);
+  window.removeEventListener('wheel', onPointerEnterOrMove);
   window.removeEventListener('error', onWindowError);
   window.removeEventListener('unhandledrejection', onUnhandledRejection);
   unlistenClose?.();
   unlistenWindowFocus?.();
+  unlistenSystemOverlay?.();
   unlistenRequestClose?.();
   unlistenWorkspaces?.();
   unlistenTelemetry?.();

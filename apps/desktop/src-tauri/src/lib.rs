@@ -12,6 +12,7 @@ mod links;
 mod pty;
 mod remote;
 mod run_processes;
+mod system_overlay;
 mod telegram;
 mod telemetry;
 mod windows;
@@ -30,8 +31,13 @@ pub fn run() {
         .manage(pty::PtyRegistry::default())
         .manage(agent_usage::AgentUsageCache::default())
         .manage(diagnostics::WindowWatch::default())
+        .manage(system_overlay::FocusedWindows::default())
         .manage(command_log::CommandActivity::default())
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                window.state::<system_overlay::FocusedWindows>().set(window.label(), *focused);
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 // The page answers with a heartbeat; a frozen or dead one is
                 // closed by the watchdog instead of blocking the close forever.
@@ -44,6 +50,7 @@ pub fn run() {
                 return;
             }
             window.state::<diagnostics::WindowWatch>().forget(window.label());
+            window.state::<system_overlay::FocusedWindows>().remove(window.label());
             diagnostics::log(
                 diagnostics::Level::Info,
                 "window",
@@ -147,6 +154,14 @@ pub fn run() {
             }
             if let Err(error) = diagnostics::start_watchdog(app.handle().clone()) {
                 diagnostics::error("watchdog", &format!("No se pudo iniciar el watchdog: {error}"));
+            }
+            for (label, window) in app.webview_windows() {
+                if window.is_focused().unwrap_or(false) {
+                    app.state::<system_overlay::FocusedWindows>().set(&label, true);
+                }
+            }
+            if let Err(error) = system_overlay::start(app.handle().clone()) {
+                diagnostics::error("system-overlay", &format!("No se pudo iniciar: {error}"));
             }
             dock::install(app.handle());
             Ok(())

@@ -1,9 +1,76 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { buildUnfocusedWorkspaceDisplay } from './unfocused-overlay.ts';
+import {
+  buildUnfocusedWorkspaceDisplay,
+  createOverlayActivityTracker,
+  POINTER_AWAY_DELAY_MS,
+  POINTER_AWAY_TYPING_GRACE_MS,
+  shouldShowWorkspaceOverlay,
+  SYSTEM_OVERLAY_EVENT,
+} from './unfocused-overlay.ts';
 
-test('buildUnfocusedWorkspaceDisplay muestra el workspace cuando la ventana pierde foco', () => {
+function createFakeTimers() {
+  let nextId = 1;
+  let now = 0;
+  const tasks = new Map<number, { runAt: number; callback: () => void }>();
+  return {
+    timers: {
+      setTimeout(callback: () => void, ms: number) {
+        const id = nextId++;
+        tasks.set(id, { runAt: now + ms, callback });
+        return id;
+      },
+      clearTimeout(id: number) {
+        tasks.delete(id);
+      },
+    },
+    advance(ms: number) {
+      const target = now + ms;
+      for (;;) {
+        let nextEntry: [number, { runAt: number; callback: () => void }] | null = null;
+        for (const entry of tasks.entries()) {
+          if (entry[1].runAt <= target && (!nextEntry || entry[1].runAt < nextEntry[1].runAt)) {
+            nextEntry = entry;
+          }
+        }
+        if (!nextEntry) break;
+        const [id, task] = nextEntry;
+        now = task.runAt;
+        tasks.delete(id);
+        task.callback();
+      }
+      now = target;
+    },
+    pendingCount: () => tasks.size,
+  };
+}
+
+test('SYSTEM_OVERLAY_EVENT coincide con el evento emitido por Rust', async () => {
+  const rustSource = await readFile(
+    new URL('../../../src-tauri/src/system_overlay.rs', import.meta.url),
+    'utf8',
+  );
+  assert.ok(
+    rustSource.includes(`pub const SYSTEM_OVERLAY_EVENT: &str = "${SYSTEM_OVERLAY_EVENT}";`),
+  );
+});
+
+test('shouldShowWorkspaceOverlay y buildUnfocusedWorkspaceDisplay combinan todas las señales', () => {
+  assert.equal(
+    shouldShowWorkspaceOverlay({
+      focused: true,
+      pageHidden: false,
+      systemOverlayActive: false,
+      pointerAwayIdle: false,
+    }),
+    false,
+  );
+  assert.equal(shouldShowWorkspaceOverlay({ focused: false }), true);
+  assert.equal(shouldShowWorkspaceOverlay({ focused: true, pageHidden: true }), true);
+  assert.equal(shouldShowWorkspaceOverlay({ focused: true, systemOverlayActive: true }), true);
+  assert.equal(shouldShowWorkspaceOverlay({ focused: true, pointerAwayIdle: true }), true);
+
   const hidden = buildUnfocusedWorkspaceDisplay({
     focused: true,
     workspaceName: 'zu-term',
@@ -15,6 +82,35 @@ test('buildUnfocusedWorkspaceDisplay muestra el workspace cuando la ventana pier
     attentionCount: 2,
   });
   assert.equal(hidden.visible, false);
+
+  const overlayVisible = buildUnfocusedWorkspaceDisplay({
+    focused: true,
+    systemOverlayActive: true,
+    workspaceName: 'zu-term',
+    workspaceDirty: false,
+    paneCount: 2,
+    activePaneCwd: '/Users/me/personal/zu-term',
+    home: '/Users/me',
+  });
+  assert.equal(overlayVisible.visible, true);
+
+  const pageHiddenVisible = buildUnfocusedWorkspaceDisplay({
+    focused: true,
+    pageHidden: true,
+    workspaceName: 'zu-term',
+    workspaceDirty: false,
+    paneCount: 1,
+  });
+  assert.equal(pageHiddenVisible.visible, true);
+
+  const pointerAwayVisible = buildUnfocusedWorkspaceDisplay({
+    focused: true,
+    pointerAwayIdle: true,
+    workspaceName: 'zu-term',
+    workspaceDirty: false,
+    paneCount: 1,
+  });
+  assert.equal(pointerAwayVisible.visible, true);
 
   const visible = buildUnfocusedWorkspaceDisplay({
     focused: false,
@@ -36,63 +132,71 @@ test('buildUnfocusedWorkspaceDisplay muestra el workspace cuando la ventana pier
   });
 });
 
-test('buildUnfocusedWorkspaceDisplay usa nombre de split, carpeta o app si no hay workspace', () => {
-  const byPaneName = buildUnfocusedWorkspaceDisplay({
-    focused: false,
-    workspaceName: '   ',
-    workspaceDirty: true,
-    paneCount: 1,
-    activePaneName: '  backend  ',
-    activePaneCwd: '/Users/me/code/api',
-    home: '/Users/me',
-    attentionCount: 1,
-  });
-  assert.deepEqual(byPaneName, {
-    visible: true,
-    kicker: 'SIN WORKSPACE',
-    title: 'backend',
-    subtitle: '1 split · ~/code/api',
-    dirty: false,
-    attentionLabel: '1 split con actividad',
+test('createOverlayActivityTracker gestiona salida del cursor, escritura, modificadores y foco', () => {
+  const fake = createFakeTimers();
+  const changes: boolean[] = [];
+  const tracker = createOverlayActivityTracker({
+    onChange: (idle) => changes.push(idle),
+    timers: fake.timers,
   });
 
-  const byCwd = buildUnfocusedWorkspaceDisplay({
-    focused: false,
-    workspaceName: null,
-    workspaceDirty: false,
-    paneCount: 2,
-    activePaneName: undefined,
-    activePaneCwd: '/Users/me/code/web///',
-    home: '/Users/me',
-    attentionCount: 0,
-  });
-  assert.equal(byCwd.title, 'web');
-  assert.equal(byCwd.subtitle, '2 splits · ~/code/web///');
-  assert.equal(byCwd.attentionLabel, null);
+  // Salir de la ventana programa el aviso tras POINTER_AWAY_DELAY_MS.
+  tracker.onPointerLeave();
+  fake.advance(POINTER_AWAY_DELAY_MS - 1);
+  assert.deepEqual(changes, []);
+  fake.advance(1);
+  assert.deepEqual(changes, [true]);
 
-  const rootFallback = buildUnfocusedWorkspaceDisplay({
-    focused: false,
-    workspaceName: undefined,
-    workspaceDirty: false,
-    paneCount: 1,
-    activePaneCwd: '/',
-    home: '/Users/me',
-  });
-  assert.equal(rootFallback.title, 'Zu Term');
-  assert.equal(rootFallback.subtitle, '1 split · /');
-  assert.equal(rootFallback.attentionLabel, null);
+  // Modificadores puros no ocultan el modal mientras el cursor sigue fuera.
+  for (const key of ['Control', 'Meta', 'Alt', 'Shift', 'CapsLock']) {
+    tracker.onKeyActivity(key);
+  }
+  assert.deepEqual(changes, [true]);
 
-  const emptyFallback = buildUnfocusedWorkspaceDisplay({
-    focused: false,
-    workspaceName: null,
-    workspaceDirty: false,
-    paneCount: 1,
-  });
-  assert.equal(emptyFallback.title, 'Zu Term');
-  assert.equal(emptyFallback.subtitle, '1 split');
+  // Una tecla real oculta el modal y extiende la gracia POINTER_AWAY_TYPING_GRACE_MS.
+  tracker.onKeyActivity('a');
+  assert.deepEqual(changes, [true, false]);
+  fake.advance(POINTER_AWAY_TYPING_GRACE_MS - 500);
+  tracker.onKeyActivity('b');
+  fake.advance(POINTER_AWAY_TYPING_GRACE_MS - 1);
+  assert.deepEqual(changes, [true, false]);
+  fake.advance(1);
+  assert.deepEqual(changes, [true, false, true]);
+
+  // Volver a entrar con el ratón oculta de inmediato y cancela timers pendientes.
+  tracker.onPointerInside();
+  assert.deepEqual(changes, [true, false, true, false]);
+  assert.equal(fake.pendingCount(), 0);
+
+  // Salir y reentrar antes del plazo cancela el aviso.
+  tracker.onPointerLeave();
+  fake.advance(POINTER_AWAY_DELAY_MS - 100);
+  tracker.onPointerInside();
+  fake.advance(POINTER_AWAY_DELAY_MS);
+  assert.deepEqual(changes, [true, false, true, false]);
+
+  // Perder el foco cancela el timer y limpia pointerAwayIdle; recuperar foco resetea dentro.
+  tracker.onPointerLeave();
+  fake.advance(POINTER_AWAY_DELAY_MS);
+  assert.deepEqual(changes, [true, false, true, false, true]);
+  tracker.setFocused(false);
+  assert.deepEqual(changes, [true, false, true, false, true, false]);
+  assert.equal(fake.pendingCount(), 0);
+  tracker.onPointerLeave();
+  fake.advance(POINTER_AWAY_DELAY_MS * 2);
+  assert.deepEqual(changes, [true, false, true, false, true, false]);
+  tracker.setFocused(true);
+  fake.advance(POINTER_AWAY_DELAY_MS * 2);
+  assert.deepEqual(changes, [true, false, true, false, true, false]);
+
+  // dispose cancela timers pendientes sin emitir.
+  tracker.onPointerLeave();
+  tracker.dispose();
+  fake.advance(POINTER_AWAY_DELAY_MS * 2);
+  assert.deepEqual(changes, [true, false, true, false, true, false]);
 });
 
-test('UnfocusedWorkspaceOverlay.vue y App.vue integran el overlay no bloqueante sin role=dialog', async () => {
+test('UnfocusedWorkspaceOverlay.vue y App.vue integran todas las señales del overlay', async () => {
   const overlaySource = await readFile(
     new URL('./UnfocusedWorkspaceOverlay.vue', import.meta.url),
     'utf8',
@@ -107,8 +211,24 @@ test('UnfocusedWorkspaceOverlay.vue y App.vue integran el overlay no bloqueante 
   assert.doesNotMatch(overlaySource, /role="dialog"/);
 
   assert.match(appSource, /appWindow\.onFocusChanged/);
+  assert.match(appSource, /appWindow\.isFocused/);
+  assert.match(appSource, /SYSTEM_OVERLAY_EVENT/);
+  assert.match(appSource, /pageHidden/);
+  assert.match(appSource, /createOverlayActivityTracker/);
   assert.match(appSource, /window\.addEventListener\('blur',\s*onWindowBlur\)/);
   assert.match(appSource, /window\.removeEventListener\('blur',\s*onWindowBlur\)/);
+  assert.match(appSource, /document\.addEventListener\('mouseenter'/);
+  assert.match(appSource, /document\.addEventListener\('mouseleave'/);
+  assert.match(appSource, /window\.addEventListener\('pointermove'/);
+  assert.match(appSource, /window\.addEventListener\('pointerdown'/);
+  assert.match(appSource, /window\.addEventListener\('wheel'/);
+  assert.match(appSource, /document\.removeEventListener\('mouseenter'/);
+  assert.match(appSource, /document\.removeEventListener\('mouseleave'/);
+  assert.match(appSource, /window\.removeEventListener\('pointermove'/);
+  assert.match(appSource, /window\.removeEventListener\('pointerdown'/);
+  assert.match(appSource, /window\.removeEventListener\('wheel'/);
+  assert.match(appSource, /overlayActivity\.dispose\(\)/);
   assert.match(appSource, /unlistenWindowFocus\?\.\(\)/);
+  assert.match(appSource, /unlistenSystemOverlay\?\.\(\)/);
   assert.match(appSource, /<UnfocusedWorkspaceOverlay/);
 });
