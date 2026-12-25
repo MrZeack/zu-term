@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, Uri};
 
 use crate::agent_usage::AgentUsageSnapshot;
 use crate::config::{AppPaths, write_private_file};
@@ -67,16 +67,24 @@ impl RemoteConfig {
 }
 
 pub const MAX_PENDING_CLIENTS: usize = 8;
+pub const MAX_ACTIVE_STREAMS: usize = 32;
+
+fn is_valid_p256_public_key(public_key: &str) -> bool {
+    public_key_bytes(public_key).is_ok_and(|bytes| PublicKey::from_sec1_bytes(&bytes).is_ok())
+}
 
 fn fingerprint_of(public_key: &str) -> String {
     BASE64.decode(public_key).map(|raw| format_fingerprint(&raw)).unwrap_or_default()
 }
 
-/// Records a phone that asked for a stream and is not approved yet. Returns
-/// whether it is new (the user has to be told).
+/// Records a phone that asked for a stream and is not approved yet. Rejects
+/// invalid keys and rotates oldest entries so floods cannot block pairing.
 pub fn note_pending(pending: &mut Vec<String>, public_key: &str) -> bool {
-    if pending.iter().any(|key| key == public_key) || pending.len() >= MAX_PENDING_CLIENTS {
+    if !is_valid_p256_public_key(public_key) || pending.iter().any(|key| key == public_key) {
         return false;
+    }
+    if pending.len() >= MAX_PENDING_CLIENTS {
+        pending.remove(0);
     }
     pending.push(public_key.to_owned());
     true
@@ -391,33 +399,41 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("La URL del servidor no puede estar vacía.".into());
     }
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        if rest.is_empty() {
-            return Err("URL HTTPS inválida.".into());
-        }
-        return Ok(format!("https://{rest}"));
+    if trimmed.chars().any(char::is_whitespace) || trimmed.contains('?') || trimmed.contains('#') {
+        return Err("URL del servidor inválida.".into());
     }
-    if let Some(rest) = trimmed.strip_prefix("wss://") {
-        if rest.is_empty() {
-            return Err("URL WSS inválida.".into());
-        }
-        return Ok(format!("https://{rest}"));
+    let (scheme, is_plain, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", false, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        ("https", false, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        ("http", true, rest)
+    } else {
+        return Err("La URL debe empezar con https:// (o http://127.0.0.1 en desarrollo).".into());
+    };
+    if rest.is_empty() {
+        return Err("URL del servidor inválida.".into());
     }
-    if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("ws://")) {
-        let host = rest.split('/').next().unwrap_or("");
-        let is_local = host == "127.0.0.1"
-            || host.starts_with("127.0.0.1:")
-            || host == "localhost"
-            || host.starts_with("localhost:");
-        if !is_local {
-            return Err(
-                "Por seguridad, solo se permite http/ws en localhost; usa https:// en producción."
-                    .into(),
-            );
-        }
-        return Ok(format!("http://{rest}"));
+    let uri: Uri =
+        format!("{scheme}://{rest}").parse().map_err(|_| "URL del servidor inválida.")?;
+    let authority = uri.authority().ok_or("URL del servidor inválida.")?;
+    if authority.as_str().contains('@') {
+        return Err("URL del servidor inválida.".into());
     }
-    Err("La URL debe empezar con https:// (o http://127.0.0.1 en desarrollo).".into())
+    let host = uri.host().ok_or("URL del servidor inválida.")?;
+    if host.is_empty() {
+        return Err("URL del servidor inválida.".into());
+    }
+    if is_plain && !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return Err(
+            "Por seguridad, solo se permite http/ws en localhost; usa https:// en producción."
+                .into(),
+        );
+    }
+    let path = uri.path().trim_end_matches('/');
+    Ok(format!("{scheme}://{authority}{path}"))
 }
 
 pub fn desktop_ws_url(normalized_server_url: &str) -> Result<String, String> {
@@ -1097,6 +1113,26 @@ struct ActiveStream {
     task: JoinHandle<()>,
 }
 
+/// Ensures at most one active stream per `(client_key, pty_id)` (and per
+/// `(client_id, pty_id)`) and bounds the total number of concurrent streams so
+/// a compromised relay cannot exhaust desktop tasks or PTY subscribers.
+fn prepare_stream_slot(
+    streams: &mut HashMap<(String, u32), ActiveStream>,
+    client_id: &str,
+    pty_id: u32,
+    client_key: &str,
+) -> bool {
+    streams.retain(|(existing_client_id, existing_pty_id), stream| {
+        let replace = *existing_pty_id == pty_id
+            && (existing_client_id == client_id || stream.client_key == client_key);
+        if replace {
+            stream.task.abort();
+        }
+        !replace
+    });
+    streams.len() < MAX_ACTIVE_STREAMS
+}
+
 async fn run_connected_session<S>(
     app_handle: &AppHandle,
     state: &Arc<Mutex<RemoteState>>,
@@ -1294,6 +1330,9 @@ fn handle_relay_frame(
             update_status(app_handle, state, keys.fingerprint(), "connected", Some(count), None);
         }
         RelayInbound::Subscribe { client_id, pty_id, client_e2e_public_key, client_nonce } => {
+            if !is_valid_p256_public_key(&client_e2e_public_key) {
+                return;
+            }
             // Only phones the user approved after comparing fingerprints.
             let (authorized, newly_pending) = {
                 let Ok(mut guard) = state.lock() else { return };
@@ -1322,8 +1361,8 @@ fn handle_relay_frame(
                 return;
             };
 
-            if let Some(prev) = streams.remove(&(client_id.clone(), pty_id)) {
-                prev.task.abort();
+            if !prepare_stream_slot(streams, &client_id, pty_id, &client_e2e_public_key) {
+                return;
             }
 
             let Ok(RemoteSubscription { mut snapshot, id: sub_id, mut rx }) =
@@ -1588,15 +1627,34 @@ mod tests {
             Ok("wss://relay.example.com/v1/ws/desktop")
         );
         assert_eq!(
-            desktop_ws_url("wss://relay.example.com").as_deref(),
-            Ok("wss://relay.example.com/v1/ws/desktop")
+            desktop_ws_url("wss://relay.example.com/sub/").as_deref(),
+            Ok("wss://relay.example.com/sub/v1/ws/desktop")
         );
         assert_eq!(
             desktop_ws_url("http://127.0.0.1:17602").as_deref(),
             Ok("ws://127.0.0.1:17602/v1/ws/desktop")
         );
-        assert!(desktop_ws_url("http://relay.example.com").is_err());
-        assert!(desktop_ws_url("ftp://relay.example.com").is_err());
+        assert_eq!(
+            desktop_ws_url("http://localhost:17602").as_deref(),
+            Ok("ws://localhost:17602/v1/ws/desktop")
+        );
+        assert_eq!(
+            desktop_ws_url("http://[::1]:17602").as_deref(),
+            Ok("ws://[::1]:17602/v1/ws/desktop")
+        );
+        for bad in [
+            "http://relay.example.com",
+            "ftp://relay.example.com",
+            "http://localhost:80@evil.example",
+            "ws://127.0.0.1:17602@evil.example",
+            "http://localhost@evil.example",
+            "https://user:pass@relay.example.com",
+            "http://localhost.evil.example",
+            "https://relay.example.com?a=1",
+            "https://relay.example.com#x",
+        ] {
+            assert!(desktop_ws_url(bad).is_err(), "expected {bad} to be rejected");
+        }
     }
 
     #[test]
@@ -1669,10 +1727,62 @@ mod tests {
         note_pending(&mut pending, PHONE_PUB);
         resolve_pending(&mut pending, &mut config, &phone_fp, false).expect("deny");
         assert!(!config.authorizes(PHONE_PUB) && pending.is_empty());
-        for index in 0..20 {
-            note_pending(&mut pending, &format!("key-{index}"));
+
+        // Invalid keys are rejected so they cannot pollute pending_clients or collide on "".
+        for invalid in ["key-0", "not-base64!", "AAAA"] {
+            assert!(!note_pending(&mut pending, invalid), "expected {invalid} to be rejected");
+        }
+        assert!(pending.is_empty());
+
+        // Valid P-256 keys rotate FIFO at MAX_PENDING_CLIENTS so floods cannot block new phones.
+        let mut last_key = String::new();
+        for _ in 0..20 {
+            last_key = RemoteKeyPair::generate().expect("key").public_key_b64().to_owned();
+            assert!(note_pending(&mut pending, &last_key));
         }
         assert_eq!(pending.len(), MAX_PENDING_CLIENTS, "a flood of requests stays bounded");
+        assert_eq!(pending.last().map(String::as_str), Some(last_key.as_str()));
+    }
+
+    #[test]
+    fn stream_slots_deduplicate_per_key_and_pty_and_cap_total_streams() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let mut streams: HashMap<(String, u32), ActiveStream> = HashMap::new();
+            let keys = fixed_stream();
+            let make_stream = |client_key: &str, pty_id: u32, generation: u64| ActiveStream {
+                generation,
+                client_key: client_key.to_owned(),
+                input: InputStream::new(pty_id, keys.receive),
+                task: tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }),
+            };
+
+            // Same authorized phone key + same ptyId with a different clientId replaces the old stream.
+            assert!(prepare_stream_slot(&mut streams, "c-1", 1, PHONE_PUB));
+            streams.insert(("c-1".into(), 1), make_stream(PHONE_PUB, 1, 1));
+            assert!(prepare_stream_slot(&mut streams, "c-2", 1, PHONE_PUB));
+            assert!(!streams.contains_key(&("c-1".into(), 1)));
+            streams.insert(("c-2".into(), 1), make_stream(PHONE_PUB, 1, 2));
+            assert_eq!(streams.len(), 1);
+
+            // Fill remaining slots up to MAX_ACTIVE_STREAMS.
+            for pty_id in 2..=(MAX_ACTIVE_STREAMS as u32) {
+                let cid = format!("c-{pty_id}");
+                assert!(prepare_stream_slot(&mut streams, &cid, pty_id, PHONE_PUB));
+                streams.insert((cid, pty_id), make_stream(PHONE_PUB, pty_id, pty_id as u64));
+            }
+            assert_eq!(streams.len(), MAX_ACTIVE_STREAMS);
+
+            // A new distinct (client_key, pty_id) beyond MAX_ACTIVE_STREAMS is refused.
+            assert!(!prepare_stream_slot(&mut streams, "c-overflow", 999, PHONE_PUB));
+            assert_eq!(streams.len(), MAX_ACTIVE_STREAMS);
+
+            for (_, stream) in streams.drain() {
+                stream.task.abort();
+            }
+        });
     }
 
     #[test]
