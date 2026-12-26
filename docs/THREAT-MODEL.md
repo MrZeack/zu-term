@@ -103,7 +103,8 @@ Tests, `scripts/` (local operation and installation) and `.github/` (CI) do not 
 - input: `.git` directories and config of any folder a split visits; `.run` PID files.
 - invariants:
   - I8 Every git command runs through `safe_git` with `core.fsmonitor=false`, no optional locks, no external diff or
-    textconv, and bounded output and time. Enforced: `git.rs` `safe_git`, `run_command_capped`.
+    textconv, no filter drivers from the repository config, no lazy fetch (`GIT_NO_LAZY_FETCH`), and bounded output and
+    time. Enforced: `git.rs` `safe_git`, `untrusted_filter_drivers`, `run_command_capped`.
 - sinks: `git` child processes.
 
 ### S4 Remote client (relay)

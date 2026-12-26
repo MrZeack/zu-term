@@ -72,6 +72,7 @@ const MAX_GIT_FILE_BYTES: u64 = 1024;
 const MAX_HEAD_BYTES: u64 = 512;
 const MAX_BRANCH_NAME_BYTES: usize = 120;
 const MAX_GIT_STATUS_BYTES: usize = 512 * 1024;
+const MAX_FILTER_CONFIG_BYTES: usize = 64 * 1024;
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GIT_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
@@ -177,9 +178,19 @@ fn kill_group(child: &mut std::process::Child) {
 /// succeeds: the first `limit` bytes and whether there was more. The rest is
 /// read and dropped so a long output never blocks the command.
 fn run_command_capped(
+    command: Command,
+    timeout: Duration,
+    limit: usize,
+) -> Option<(Vec<u8>, bool)> {
+    run_command_capped_if(command, timeout, limit, std::process::ExitStatus::success)
+}
+
+/// `run_command_capped` that keeps stdout when `accepted` takes the exit status.
+fn run_command_capped_if(
     mut command: Command,
     timeout: Duration,
     limit: usize,
+    accepted: fn(&std::process::ExitStatus) -> bool,
 ) -> Option<(Vec<u8>, bool)> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -215,7 +226,7 @@ fn run_command_capped(
             }
         }
     };
-    if !status.success() {
+    if !accepted(&status) {
         return None;
     }
     reader.join().ok()
@@ -229,7 +240,7 @@ fn run_command_with_timeout(command: Command, timeout: Duration) -> Option<Strin
 /// Runs `git status --porcelain=v1` in the directory, through `safe_git`: it
 /// takes no optional locks and never runs the repository's fsmonitor hook.
 pub fn detect_git_status(cwd: &Path) -> Option<GitStatusSummary> {
-    let command = safe_git(cwd, &["status", "--porcelain=v1", "--untracked-files=normal"]);
+    let command = safe_git(cwd, &["status", "--porcelain=v1", "--untracked-files=normal"])?;
 
     let text = run_command_with_timeout(command, GIT_STATUS_TIMEOUT)?;
     Some(parse_git_status(&text))
@@ -261,9 +272,54 @@ pub fn detect_git_branches_for_cwds(cwds: &[String]) -> Vec<GitBranchInfo> {
     results
 }
 
+/// Filter drivers that the repository itself configures (local, worktree or
+/// included scopes), which git would run on its files: only drivers from the
+/// user's own global or system config are trusted. `None` when the config
+/// cannot be read whole, so the caller runs nothing.
+fn untrusted_filter_drivers(root: &Path) -> Option<BTreeSet<String>> {
+    let mut command = Command::new("git");
+    command
+        .args(["config", "--show-scope", "-z", "--get-regexp", r"^filter\."])
+        .current_dir(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C");
+    // `git config --get-regexp` exits with 1 when no key matches.
+    let no_match_or_success =
+        |status: &std::process::ExitStatus| status.success() || status.code() == Some(1);
+    let (bytes, truncated) = run_command_capped_if(
+        command,
+        GIT_STATUS_TIMEOUT,
+        MAX_FILTER_CONFIG_BYTES,
+        no_match_or_success,
+    )?;
+    if truncated {
+        return None;
+    }
+    // Records are `scope\0key\nvalue\0`; the driver name sits between the
+    // first and the last dot of the key.
+    let mut drivers = BTreeSet::new();
+    let mut fields = bytes.split(|byte| *byte == 0).filter(|field| !field.is_empty());
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        if matches!(scope, b"global" | b"system") {
+            continue;
+        }
+        let key = entry.split(|byte| *byte == b'\n').next().unwrap_or_default();
+        let key = String::from_utf8_lossy(key);
+        let (Some(first), Some(last)) = (key.find('.'), key.rfind('.')) else { return None };
+        if first >= last {
+            return None;
+        }
+        drivers.insert(key[first + 1..last].to_string());
+    }
+    Some(drivers)
+}
+
 /// git in `root` without running anything the repository configures: no
-/// external diff or textconv tools and no fsmonitor hook.
-fn safe_git(root: &Path, args: &[&str]) -> Command {
+/// external diff or textconv tools, no fsmonitor hook, no filter drivers and
+/// no lazy fetch of missing objects (which would start the configured
+/// transport). `None` when the repository config cannot be checked.
+fn safe_git(root: &Path, args: &[&str]) -> Option<Command> {
+    let drivers = untrusted_filter_drivers(root)?;
     let mut command = Command::new("git");
     command
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=off"])
@@ -272,15 +328,42 @@ fn safe_git(root: &Path, args: &[&str]) -> Command {
         .args(args)
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C");
-    command
+    // Command-scope config wins over the repository's: each driver it names
+    // gets empty commands, so git runs none of them. The environment form
+    // keeps the key whole whatever characters the driver name holds.
+    let overrides: Vec<(String, &str)> = drivers
+        .iter()
+        .flat_map(|name| {
+            ["clean", "smudge", "process"]
+                .map(|key| (format!("filter.{name}.{key}"), ""))
+                .into_iter()
+                .chain([(format!("filter.{name}.required"), "false")])
+        })
+        .collect();
+    command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+    for (index, (key, value)) in overrides.iter().enumerate() {
+        command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+    Some(command)
+}
+
+fn run_safe_git(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    limit: usize,
+) -> Option<(Vec<u8>, bool)> {
+    run_command_capped(safe_git(root, args)?, timeout, limit)
 }
 
 const DIFF_ARGS: [&str; 5] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
 fn diff_output(root: &Path, extra: &[&str], limit: usize) -> Result<(Vec<u8>, bool), String> {
     let args: Vec<&str> = DIFF_ARGS.iter().chain(extra).copied().collect();
-    run_command_capped(safe_git(root, &args), GIT_DIFF_TIMEOUT, limit)
+    run_safe_git(root, &args, GIT_DIFF_TIMEOUT, limit)
         .ok_or_else(|| "git diff no respondió".to_string())
 }
 
@@ -293,8 +376,9 @@ pub fn git_diff_in(root: &Path) -> Result<GitDiff, String> {
         diff_output(root, &[], MAX_GIT_DIFF_BYTES - staged.len())?
     };
 
-    let untracked = run_command_capped(
-        safe_git(root, &["ls-files", "--others", "--exclude-standard", "-z"]),
+    let untracked = run_safe_git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
         GIT_DIFF_TIMEOUT,
         MAX_GIT_STATUS_BYTES,
     )
@@ -362,7 +446,7 @@ pub fn git_log_in(root: &Path, skip: usize, limit: usize) -> Result<GitLogPage, 
         &skip,
         &count,
     ];
-    let (bytes, _) = run_command_capped(safe_git(root, &args), GIT_DIFF_TIMEOUT, MAX_GIT_LOG_BYTES)
+    let (bytes, _) = run_safe_git(root, &args, GIT_DIFF_TIMEOUT, MAX_GIT_LOG_BYTES)
         .ok_or_else(|| "git log no respondió".to_string())?;
     let mut commits: Vec<GitCommit> = bytes
         .split(|byte| *byte == 0)
@@ -387,8 +471,9 @@ pub fn git_show_in(root: &Path, hash: &str) -> Result<GitCommitDetail, String> {
     if !valid_commit_hash(hash) {
         return Err("commit no válido".into());
     }
-    let (body, _) = run_command_capped(
-        safe_git(root, &["show", "-s", "--format=%B", hash]),
+    let (body, _) = run_safe_git(
+        root,
+        &["show", "-s", "--format=%B", hash],
         GIT_DIFF_TIMEOUT,
         MAX_COMMIT_BODY_BYTES,
     )
@@ -404,9 +489,8 @@ pub fn git_show_in(root: &Path, hash: &str) -> Result<GitCommitDetail, String> {
         "--diff-merges=first-parent",
         hash,
     ];
-    let (diff, truncated) =
-        run_command_capped(safe_git(root, &args), GIT_DIFF_TIMEOUT, MAX_GIT_DIFF_BYTES)
-            .ok_or_else(|| "git show no respondió".to_string())?;
+    let (diff, truncated) = run_safe_git(root, &args, GIT_DIFF_TIMEOUT, MAX_GIT_DIFF_BYTES)
+        .ok_or_else(|| "git show no respondió".to_string())?;
     Ok(GitCommitDetail {
         body: String::from_utf8_lossy(&body).into_owned(),
         diff: String::from_utf8_lossy(&diff).into_owned(),
@@ -784,6 +868,60 @@ UU conflict.txt
         assert!(git_show_for("relative", "abcdef1").is_err());
         let _ = fs::remove_dir_all(root);
     }
+    fn touch_command(marker: &Path) -> String {
+        format!("touch {}; cat", marker.display())
+    }
+
+    #[test]
+    fn status_and_diff_never_run_the_repository_filter_drivers() {
+        let root = repo("filter-hostile");
+        fs::write(root.join(".gitattributes"), "* filter=x\n").unwrap();
+        fs::write(root.join("a.txt"), "x\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+        let marker = root.join("ran");
+        for key in ["clean", "smudge", "process"] {
+            git(&root, &["config", &format!("filter.x.{key}"), &touch_command(&marker)]);
+        }
+        git(&root, &["config", "filter.x.required", "true"]);
+        // A different mtime makes git re-hash the file through the clean filter.
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::options().write(true).open(root.join("a.txt")).unwrap().set_modified(old).unwrap();
+
+        assert!(detect_git_status(&root).is_some(), "status still works");
+        git_diff_in(&root).expect("diff still works");
+        assert!(!marker.exists(), "git ran a filter driver from the repository config");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_and_diff_never_lazy_fetch_through_the_repository_transport() {
+        let root = repo("lazy-fetch");
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-qm", "init"]);
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD:a.txt"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let blob = String::from_utf8(output.stdout).unwrap();
+        let blob = blob.trim();
+        fs::remove_file(root.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        let marker = root.join("ran");
+        git(&root, &["config", "core.repositoryformatversion", "1"]);
+        git(&root, &["config", "extensions.partialClone", "origin"]);
+        git(&root, &["config", "remote.origin.promisor", "true"]);
+        git(&root, &["config", "remote.origin.url", root.to_str().unwrap()]);
+        git(&root, &["config", "remote.origin.uploadpack", &touch_command(&marker)]);
+        fs::write(root.join("a.txt"), "b\n").unwrap();
+
+        let _ = detect_git_status(&root);
+        let _ = git_diff_in(&root);
+        assert!(!marker.exists(), "git fetched a missing object through the repository transport");
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn periodic_status_never_runs_the_repository_fsmonitor() {
         let root = repo("status-hostile");
