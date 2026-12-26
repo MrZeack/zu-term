@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  APPROVAL_ARM_MS,
   buildRemoteWindowSummary,
+  canConfirmApproval,
   DEFAULT_REMOTE_STATUS,
   remoteToolbarLabel,
   sameRemoteWindowSummary,
+  startApproval,
 } from './remote.ts';
 
 test('buildRemoteWindowSummary includes only panes with live PTYs and preserves agent + git metadata', () => {
@@ -91,7 +94,10 @@ test('el diálogo Remoto aprueba, rechaza y quita celulares por su huella', asyn
   const app = await readFile(new URL('../../App.vue', import.meta.url), 'utf8');
 
   assert.match(dialog, /v-for="fingerprint in status\.pendingClients"/);
-  assert.match(dialog, /emit\('authorize', fingerprint, true\)/);
+  // Approving takes a second, delayed step on a frozen fingerprint.
+  assert.doesNotMatch(dialog, /emit\('authorize', fingerprint, true\)/);
+  assert.match(dialog, /startApproval\(fingerprint, Date\.now\(\)\)/);
+  assert.match(dialog, /emit\('authorize', approval\.value\.fingerprint, true\)/);
   assert.match(dialog, /emit\('authorize', fingerprint, false\)/);
   assert.match(dialog, /v-for="fingerprint in status\.authorizedClients"/);
   assert.match(dialog, /emit\('revoke', fingerprint\)/);
@@ -104,6 +110,18 @@ test('el diálogo Remoto aprueba, rechaza y quita celulares por su huella', asyn
   assert.match(app, /@revoke="/);
   // A new request opens the dialog so it is not missed.
   assert.match(app, /pendingClients\.length > previousPending/);
+});
+
+test('la aprobación de un celular fija la huella y se arma tras una pausa', () => {
+  const approval = startApproval('BBBB', 1000);
+  assert.deepEqual(approval, { fingerprint: 'BBBB', armedAt: 1000 + APPROVAL_ARM_MS });
+  assert.ok(APPROVAL_ARM_MS >= 500);
+  // A click right away (the dialog just opened, or a double click) does nothing.
+  assert.equal(canConfirmApproval(approval, ['AAAA', 'BBBB'], 1000), false);
+  assert.equal(canConfirmApproval(approval, ['AAAA', 'BBBB'], approval.armedAt), true);
+  // The list moved and the key is gone: nothing to approve.
+  assert.equal(canConfirmApproval(approval, ['AAAA', 'CCCC'], approval.armedAt), false);
+  assert.equal(canConfirmApproval(null, ['BBBB'], approval.armedAt), false);
 });
 
 test('no trae ningún relay predeterminado: el usuario elige el suyo', () => {

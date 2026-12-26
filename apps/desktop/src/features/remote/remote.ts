@@ -140,3 +140,28 @@ export function remoteToolbarLabel(status: RemoteStatus): string {
   }
   return 'Remoto';
 }
+
+/** How long the confirm button of a phone approval stays inert, so a click
+ * meant for something else (a dialog that just opened, a double click, a row
+ * that moved) never approves a key. */
+export const APPROVAL_ARM_MS = 800;
+
+/** A phone approval in progress: the fingerprint is frozen when chosen. */
+export interface PendingApproval {
+  fingerprint: string;
+  armedAt: number;
+}
+
+export function startApproval(fingerprint: string, now: number): PendingApproval {
+  return { fingerprint, armedAt: now + APPROVAL_ARM_MS };
+}
+
+export function canConfirmApproval(
+  approval: PendingApproval | null,
+  pendingClients: readonly string[],
+  now: number,
+): boolean {
+  return (
+    approval !== null && now >= approval.armedAt && pendingClients.includes(approval.fingerprint)
+  );
+}

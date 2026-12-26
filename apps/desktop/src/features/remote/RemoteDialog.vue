@@ -1,6 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
-import type { RemoteStatus } from './remote.ts';
+import { onBeforeUnmount, ref, watch } from 'vue';
+import {
+  APPROVAL_ARM_MS,
+  canConfirmApproval,
+  startApproval,
+  type PendingApproval,
+  type RemoteStatus,
+} from './remote.ts';
 
 const props = defineProps<{
   visible: boolean;
@@ -39,6 +45,48 @@ watch(
     keepAwake.value = next;
   },
 );
+
+// Approving a phone takes two steps: "Aprobar" freezes one fingerprint and
+// shows it alone; "Confirmar" works only after APPROVAL_ARM_MS.
+const approval = ref<PendingApproval | null>(null);
+const approvalArmed = ref(false);
+let armTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cancelApproval() {
+  clearTimeout(armTimer);
+  approval.value = null;
+  approvalArmed.value = false;
+}
+
+function onApprove(fingerprint: string) {
+  cancelApproval();
+  approval.value = startApproval(fingerprint, Date.now());
+  armTimer = setTimeout(() => {
+    approvalArmed.value = true;
+  }, APPROVAL_ARM_MS);
+}
+
+function onConfirmApproval() {
+  if (
+    !approval.value ||
+    !canConfirmApproval(approval.value, props.status.pendingClients, Date.now())
+  ) {
+    return;
+  }
+  emit('authorize', approval.value.fingerprint, true);
+  cancelApproval();
+}
+
+watch(
+  () => [props.visible, props.status.pendingClients] as const,
+  ([visible, pending]) => {
+    if (!visible || (approval.value && !pending.includes(approval.value.fingerprint))) {
+      cancelApproval();
+    }
+  },
+);
+
+onBeforeUnmount(cancelApproval);
 
 function onSubmit() {
   emit('connect', {
@@ -110,25 +158,50 @@ function onKeepAwakeChange(event: Event) {
           Aprueba solo si la huella coincide con la que muestra tu celular. Un celular aprobado
           puede ver y escribir en todas tus terminales.
         </p>
-        <div v-for="fingerprint in status.pendingClients" :key="fingerprint" class="client-row">
-          <code>{{ fingerprint }}</code>
-          <button
-            class="dialog-button dialog-button--quiet"
-            type="button"
-            :disabled="busy"
-            @click="emit('authorize', fingerprint, false)"
-          >
-            Rechazar
-          </button>
-          <button
-            class="dialog-button dialog-button--primary"
-            type="button"
-            :disabled="busy"
-            @click="emit('authorize', fingerprint, true)"
-          >
-            Aprobar
-          </button>
+        <div v-if="approval" class="approval-confirm">
+          <p class="fingerprint-help">
+            Confirma que esta huella es idéntica a la que muestra tu celular:
+          </p>
+          <code>{{ approval.fingerprint }}</code>
+          <div class="approval-actions">
+            <button
+              class="dialog-button dialog-button--quiet"
+              type="button"
+              @click="cancelApproval"
+            >
+              Cancelar
+            </button>
+            <button
+              class="dialog-button dialog-button--primary"
+              type="button"
+              :disabled="busy || !approvalArmed"
+              @click="onConfirmApproval"
+            >
+              Confirmar aprobación
+            </button>
+          </div>
         </div>
+        <template v-else>
+          <div v-for="fingerprint in status.pendingClients" :key="fingerprint" class="client-row">
+            <code>{{ fingerprint }}</code>
+            <button
+              class="dialog-button dialog-button--quiet"
+              type="button"
+              :disabled="busy"
+              @click="emit('authorize', fingerprint, false)"
+            >
+              Rechazar
+            </button>
+            <button
+              class="dialog-button dialog-button--primary"
+              type="button"
+              :disabled="busy"
+              @click="onApprove(fingerprint)"
+            >
+              Aprobar
+            </button>
+          </div>
+        </template>
       </section>
 
       <section v-if="status.authorizedClients.length" class="clients">
@@ -356,6 +429,23 @@ function onKeepAwakeChange(event: Event) {
   font-family: Menlo, monospace;
   font-size: 11px;
   overflow-wrap: anywhere;
+}
+
+.approval-confirm code {
+  display: block;
+  margin-top: 8px;
+  color: var(--accent);
+  font-family: Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .remote-form {
