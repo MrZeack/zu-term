@@ -30,6 +30,7 @@ fn truncate_utf8(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+// DEFERRED(D-1)
 /// Complete, well-formed records; a trailing partial one is ignored.
 pub fn parse(data: &[u8]) -> Vec<ShellRecord> {
     let Some(last) = data.iter().rposition(|&b| b == 0x1e) else { return Vec::new() };

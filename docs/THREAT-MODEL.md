@@ -38,6 +38,8 @@ Tests, `scripts/` (local operation and installation) and `.github/` (CI) do not 
 - A5 The user's agent configuration (`~/.claude/settings.json`, Antigravity hooks) that Zu Term edits on request.
 - A6 Integrity of what the user sees: which split, folder, agent and alert is shown.
 
+<!-- DEFERRED(D-8) -->
+
 ## Wanted
 
 - W1 Terminal output (P1) or folder content (P2) that makes Zu Term run code, open an executable, write a file or

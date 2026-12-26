@@ -77,6 +77,7 @@ fn fingerprint_of(public_key: &str) -> String {
     BASE64.decode(public_key).map(|raw| format_fingerprint(&raw)).unwrap_or_default()
 }
 
+// DEFERRED(D-4)
 /// Records a phone that asked for a stream and is not approved yet. Rejects
 /// invalid keys and rotates oldest entries so floods cannot block pairing.
 pub fn note_pending(pending: &mut Vec<String>, public_key: &str) -> bool {

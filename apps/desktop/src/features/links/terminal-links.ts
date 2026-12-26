@@ -52,6 +52,7 @@ export function attachTerminalLinks(
       callback(links.length > 0 ? links : undefined);
     },
   });
+  // DEFERRED(D-3)
   // OSC 8 hyperlinks: a plain click does nothing (xterm would otherwise ask
   // and open the URI itself); Ctrl+click goes through the same path.
   term.options.linkHandler = {

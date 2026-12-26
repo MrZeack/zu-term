@@ -96,6 +96,7 @@ export function parseInline(text: string): MarkdownInline[] {
       }
     }
 
+    // DEFERRED(D-2)
     // Markdown link: [label](href)
     if (rest.startsWith('[')) {
       const linkMatch = /^\[([^\]\n]+)\]\(([^)\n]+)\)/.exec(rest);

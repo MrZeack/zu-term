@@ -179,6 +179,7 @@ impl Tracker {
                     tree.insert(child, Node { ppid: basic.ppid, start: basic.start });
                     owner.insert(child, *root);
                     stack.push(child);
+                    // DEFERRED(D-1)
                     let key = (child, basic.start);
                     if let MapEntry::Vacant(slot) = self.argv.entry(key)
                         && let Some(argv) = source.argv(child).filter(|argv| !argv.is_empty())

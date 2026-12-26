@@ -115,6 +115,7 @@ pub fn detect_handoffs(cwds: &[String], home: &Path) -> Vec<HandoffLocation> {
     found
 }
 
+// DEFERRED(D-2)
 pub fn list_directory(
     raw_path: &str,
     show_hidden: bool,

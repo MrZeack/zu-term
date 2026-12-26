@@ -51,6 +51,7 @@ impl Api {
             .ok_or_else(|| "Telegram no devolvió el nombre del bot.".to_owned())
     }
 
+    // DEFERRED(D-5)
     /// The newest private chat whose last pending message is `/start`.
     pub fn start_chat(&self) -> Result<Option<Chat>, String> {
         let updates = self.call("getUpdates", &json!({ "allowed_updates": ["message"] }))?;

@@ -92,6 +92,7 @@ fn read_text_file(path: &Path, limit: u64) -> Option<String> {
     Some(buffer)
 }
 
+// DEFERRED(D-2)
 /// Detects the git branch of a directory if and only if that directory
 /// directly contains a git repository (`.git` directory or file).
 /// Parent directories are NEVER searched.

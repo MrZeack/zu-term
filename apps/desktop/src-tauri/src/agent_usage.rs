@@ -688,6 +688,7 @@ fn build_claude_hook_script(usage_path: &Path, previous_command: Option<&str>) -
     script
 }
 
+// DEFERRED(D-6)
 pub(crate) fn write_json_atomic(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err("ruta de configuración inválida".into());

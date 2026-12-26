@@ -226,6 +226,7 @@ onMounted(async () => {
       if (turn) emit('turn', turn);
       return true;
     }
+    // DEFERRED(D-3)
     const agent = parseZuTermAgent(payload);
     if (agent === undefined) return false;
     emit('agent', agent);
