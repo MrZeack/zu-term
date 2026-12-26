@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -17,6 +17,7 @@ pub const MAX_DIR_ENTRIES: usize = 1000;
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 pub const CONFLICT_ERROR_PREFIX: &str = "CONFLICT:";
 const BINARY_SNIFF_BYTES: usize = 8192;
+const TEMP_FILE_ATTEMPTS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -311,6 +312,23 @@ pub fn read_file_preview(raw_path: &str) -> Result<FileContent, String> {
     }
 }
 
+/// Creates a new temp file next to the edited one, with a random name and
+/// `create_new` (O_EXCL), so a planted file or symlink is never opened.
+fn create_temp_file(parent: &Path, file_name: &str) -> Result<(PathBuf, File), String> {
+    for _ in 0..TEMP_FILE_ATTEMPTS {
+        let mut raw = [0_u8; 8];
+        getrandom::fill(&mut raw).map_err(|e| format!("rng error: {e}"))?;
+        let suffix: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = parent.join(format!(".{file_name}.zu-tmp.{suffix}"));
+        match File::options().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("no se pudo crear el archivo temporal: {err}")),
+        }
+    }
+    Err("no se pudo crear el archivo temporal".into())
+}
+
 pub fn write_file_content(
     raw_path: &str,
     content: &str,
@@ -350,11 +368,17 @@ pub fn write_file_content(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    let temp_path = parent.join(format!(".{file_name}.zu-tmp.{}", std::process::id()));
-
-    fs::write(&temp_path, content.as_bytes())
-        .map_err(|e| format!("no se pudo escribir el archivo temporal: {e}"))?;
-    let _ = fs::set_permissions(&temp_path, meta.permissions());
+    let (temp_path, mut temp) = create_temp_file(parent, &file_name)?;
+    let written = temp
+        .write_all(content.as_bytes())
+        // Set on the open handle: the path is never followed again.
+        .and_then(|()| temp.set_permissions(meta.permissions()))
+        .and_then(|()| temp.sync_all());
+    drop(temp);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("no se pudo escribir el archivo temporal: {err}"));
+    }
     if let Err(err) = fs::rename(&temp_path, &canonical) {
         let _ = fs::remove_file(&temp_path);
         return Err(format!("no se pudo guardar el archivo: {err}"));
@@ -502,6 +526,29 @@ mod tests {
         assert!(read_file_preview(dir.to_str().unwrap()).is_err());
 
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_never_writes_through_a_planted_temp_symlink() {
+        let dir = test_dir("write-symlink");
+        let outside = test_dir("write-symlink-target");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::create_dir_all(&outside).expect("outside");
+        let target = outside.join("zshrc");
+        fs::write(&target, "original\n").expect("target");
+        let file = dir.join("notes.md");
+        fs::write(&file, "antes\n").expect("seed");
+        let planted = dir.join(format!(".notes.md.zu-tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&target, &planted).expect("symlink");
+
+        write_file_content(file.to_str().unwrap(), "después\n", None, None).expect("write ok");
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original\n", "wrote through the link");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "después\n");
+        assert!(!fs::symlink_metadata(&file).unwrap().file_type().is_symlink());
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(outside);
     }
 
     #[test]
