@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-/// Names whose assigned value is treated as a secret (`PWD`/`OLDPWD` excluded).
+/// Words that make an assigned name secret (`PWD`/`OLDPWD` excluded).
 const SENSITIVE_NAMES: &[&str] = &[
     "TOKEN",
     "SECRET",
@@ -22,44 +22,111 @@ const SENSITIVE_NAMES: &[&str] = &[
     "SESSION",
     "COOKIE",
 ];
+/// Dash-separated parts of a flag name that make its value secret.
+const SECRET_FLAG_PARTS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "pass",
+    "passin",
+    "passout",
+    "pwd",
+    "secret",
+    "token",
+    "key",
+    "apikey",
+    "credential",
+    "credentials",
+    "auth",
+];
+/// A flag ending in one of these names where the secret is, not the secret.
+const SECRET_FLAG_REFERENCES: &[&str] = &["file", "stdin", "path", "env", "fd", "helper"];
 const MIN_RANDOM_WORD: usize = 32;
 const MIN_ENTROPY_BITS: f64 = 3.5;
+
+/// A value inside single quotes, also with the `'\''` that `shell_join` writes
+/// for an embedded quote.
+const SQ: &str = r"[^']*(?:'\\''[^']*)*";
+/// A value inside double quotes, with backslash escapes.
+const DQ: &str = r#"(?:[^"\\]|\\.)*"#;
+/// An unquoted value: it ends at whitespace, a quote or a shell separator.
+const BARE: &str = r#"[^\s;&|'"]+"#;
+/// What may stand just before a word.
+const WORD_START: &str = r"(?:^|[\s;&|(])";
 
 fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid redaction pattern")
 }
 
+/// A word `<lhs><value>` in its three forms: unquoted (the value may be
+/// quoted, or bare without a leading `bare_lead`), and the whole word in
+/// single or in double quotes, as `shell_join` and users write it.
+fn word_patterns(lhs: &str, sep_bare: &str, bare_lead: &str) -> [Regex; 3] {
+    [
+        re(&format!(
+            r#"(?P<keep>{WORD_START}{lhs}{sep_bare})(?P<value>'{SQ}'|"{DQ}"|[^\s;&|'"{bare_lead}](?:{BARE})?)"#
+        )),
+        re(&format!(r"(?P<keep>{WORD_START}'{lhs}=)(?P<value>{SQ})(?P<tail>')")),
+        re(&format!(r#"(?P<keep>{WORD_START}"{lhs}=)(?P<value>{DQ})(?P<tail>")"#)),
+    ]
+}
+
 static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+    // An unterminated block (a command cut at the scan limit) is hidden to the end.
+    re(
+        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----(?:.*?-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----|.*)",
+    )
 });
-static URL_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'"]+:)([^/\s@'"]+)(@)"#));
+static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?P<keep>[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'"]+:)(?P<value>[^/\s@'"]+)(?P<tail>@)"#)
+});
 static URL_TOKEN_USER: LazyLock<Regex> =
     LazyLock::new(|| re(r#"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@'"]{16,})@"#));
 static QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r##"(?i)([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|key|secret|client_secret|sig|signature|password|auth)=)([^&\s'"#]+)"##,
+        r##"(?i)(?P<keep>[?&](?:access_token|refresh_token|id_token|token|api_key|apikey|key|secret|client_secret|sig|signature|password|auth)=)(?P<value>[^&\s'"#]+)"##,
     )
 });
 static AUTH_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?i)((?:proxy-)?authorization\s*:\s*(?:bearer\s+|basic\s+|token\s+)?)([^'"\s]+)"#)
+    re(
+        r#"(?i)(?P<keep>(?:proxy-)?authorization\s*:\s*(?:bearer\s+|basic\s+|token\s+)?)(?P<value>[^'"\s]+)"#,
+    )
 });
 static KEY_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(?i)((?:x-[a-z0-9-]*(?:key|token|secret|auth)[a-z0-9-]*|api-key|cookie)\s*:\s*)([^'"\s]+)"#,
+        r#"(?i)(?P<keep>(?:x-[a-z0-9-]*(?:key|token|secret|auth)[a-z0-9-]*|api-key|cookie)\s*:\s*)(?P<value>[^'"\s]+)"#,
     )
 });
-static USER_PASSWORD: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"((?:\s-u\s*|\s--user[\s=]+)['"]?[^\s:'"]+:)([^\s'"]+)"#));
-static ASSIGNMENT: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*=)('[^']*'|"[^"]*"|[^\s;&|'"]+)"#));
-static SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+/// `"password": "…"` in a JSON body, also with the quotes escaped.
+static JSON_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r#"(--(?:client-secret|secret-key|access-key|auth-token|api-key|apikey|password|passwd|pass|token|secret|key)(?:=|\s+))('[^']*'|"[^"]*"|[^\s'"]+)"#,
+        r#"(?i)(?P<keep>\\?"[a-z0-9_-]*(?:password|passwd|passphrase|secret|token|api_?key|credential)[a-z0-9_-]*\\?"\s*:\s*\\?")(?P<value>[^"\\]+)"#,
     )
 });
-static MYSQL: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:mysql|mariadb|mysqldump|mysqladmin)\b"));
-static MYSQL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| re(r#"(\s-p)([^\s'"]+)"#));
+static USER_PASSWORD: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    let user = r"(?:\s-u\s*|\s--user[\s=]+)";
+    [
+        re(&format!(r"(?P<keep>{user}'[^\s:']+:)(?P<value>{SQ})(?P<tail>')")),
+        re(&format!(r#"(?P<keep>{user}"[^\s:"]+:)(?P<value>{DQ})(?P<tail>")"#)),
+        re(&format!(r#"(?P<keep>{user}[^\s:'"]+:)(?P<value>{BARE})"#)),
+    ]
+});
+static ASSIGNMENT: LazyLock<[Regex; 3]> =
+    LazyLock::new(|| word_patterns("(?P<name>[A-Za-z_][A-Za-z0-9_]*)", "=", ""));
+static SECRET_FLAG: LazyLock<[Regex; 3]> =
+    LazyLock::new(|| word_patterns(r"(?P<name>--?[A-Za-z0-9][A-Za-z0-9_-]*)", r"(?:=|\s+)", "-"));
+/// Tools whose short flag takes a password: `(program, flag pattern)`. A
+/// mysql `-p` takes it only when attached (`-p db` asks for it).
+static PASSWORD_SHORT_FLAGS: LazyLock<Vec<(Regex, Regex)>> = LazyLock::new(|| {
+    let flag = |pattern: &str| {
+        re(&format!(r#"(?P<keep>\s['"]?{pattern})(?P<value>'{SQ}'|"{DQ}"|{BARE})"#))
+    };
+    vec![
+        (re(r"\b(?:mysql|mariadb|mysqldump|mysqladmin)\b"), flag("-p")),
+        (re(r"\bsshpass\b"), flag(r"-p\s*")),
+        (re(r"\bredis-cli\b"), flag(r"-a\s*")),
+    ]
+});
 static KNOWN_TOKENS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     vec![
         ("github", re(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")),
@@ -78,23 +145,43 @@ fn is_masked(value: &str) -> bool {
     value.contains('«')
 }
 
-/// Replaces group 2 of every match with the mask, keeping groups 1 and 3.
-fn mask_value(text: String, pattern: &Regex, count: &mut usize) -> String {
+/// Replaces the `value` group of every match that `secret` accepts with the
+/// mask, keeping the `keep` and `tail` groups.
+fn mask_where(
+    text: String,
+    pattern: &Regex,
+    count: &mut usize,
+    secret: fn(&Captures) -> bool,
+) -> String {
     pattern
         .replace_all(&text, |caps: &Captures| {
-            if is_masked(&caps[2]) {
+            if is_masked(&caps["value"]) || !secret(caps) {
                 return caps[0].to_string();
             }
             *count += 1;
-            let tail = caps.get(3).map_or("", |m| m.as_str());
-            format!("{}{MASK}{tail}", &caps[1])
+            let tail = caps.name("tail").map_or("", |m| m.as_str());
+            format!("{}{MASK}{tail}", &caps["keep"])
         })
         .into_owned()
 }
 
-fn sensitive_name(name: &str) -> bool {
-    let upper = name.trim_end_matches('=').to_ascii_uppercase();
-    upper != "PWD" && upper != "OLDPWD" && SENSITIVE_NAMES.iter().any(|word| upper.contains(word))
+fn mask_value(text: String, pattern: &Regex, count: &mut usize) -> String {
+    mask_where(text, pattern, count, |_| true)
+}
+
+fn sensitive_name(caps: &Captures) -> bool {
+    let upper = caps["name"].to_ascii_uppercase();
+    if upper == "PWD" || upper == "OLDPWD" {
+        return false;
+    }
+    upper.ends_with("PWD") || SENSITIVE_NAMES.iter().any(|word| upper.contains(word))
+}
+
+fn secret_flag(caps: &Captures) -> bool {
+    let name = caps["name"].trim_start_matches('-').to_ascii_lowercase();
+    let parts: Vec<&str> = name.split(['-', '_']).collect();
+    let refers = parts.last().is_some_and(|last| SECRET_FLAG_REFERENCES.contains(last));
+    !refers && parts.iter().any(|part| SECRET_FLAG_PARTS.contains(part))
 }
 
 fn looks_random(word: &str) -> bool {
@@ -139,21 +226,23 @@ pub fn redact(command: &str) -> (String, usize) {
             format!("{}{MASK}@", &caps[1])
         })
         .into_owned();
-    for pattern in [&*QUERY_SECRET, &*AUTH_HEADER, &*KEY_HEADER, &*USER_PASSWORD] {
+    for pattern in [&*QUERY_SECRET, &*AUTH_HEADER, &*KEY_HEADER, &*JSON_SECRET] {
         text = mask_value(text, pattern, &mut count);
     }
-    text = ASSIGNMENT
-        .replace_all(&text, |caps: &Captures| {
-            if !sensitive_name(&caps[2]) || is_masked(&caps[3]) {
-                return caps[0].to_string();
-            }
-            count += 1;
-            format!("{}{}{MASK}", &caps[1], &caps[2])
-        })
-        .into_owned();
-    text = mask_value(text, &SECRET_FLAG, &mut count);
-    if MYSQL.is_match(&text) {
-        text = mask_value(text, &MYSQL_PASSWORD, &mut count);
+    // Quoted forms first: the unquoted form would stop at a space inside them.
+    for pattern in USER_PASSWORD.iter() {
+        text = mask_value(text, pattern, &mut count);
+    }
+    for pattern in ASSIGNMENT.iter().rev() {
+        text = mask_where(text, pattern, &mut count, sensitive_name);
+    }
+    for pattern in SECRET_FLAG.iter().rev() {
+        text = mask_where(text, pattern, &mut count, secret_flag);
+    }
+    for (program, pattern) in PASSWORD_SHORT_FLAGS.iter() {
+        if program.is_match(&text) {
+            text = mask_value(text, pattern, &mut count);
+        }
     }
     for (label, pattern) in KNOWN_TOKENS.iter() {
         text = pattern
@@ -229,6 +318,39 @@ mod tests {
             "printf '«censurado:private-key»'",
         ),
         ("deploy --key Zx9Qw3Er7Ty1Ui5Op2As8Df4Gh6Jk0LzXcVb", "deploy --key «censurado»"),
+        ("MYSQL_PWD=hunter2 mysql -u root", "MYSQL_PWD=«censurado» mysql -u root"),
+        ("sshpass -p hunter2 ssh h", "sshpass -p «censurado» ssh h"),
+        ("redis-cli -a hunter2 ping", "redis-cli -a «censurado» ping"),
+        (
+            "openssl pkcs12 -passin pass:hunter2 -in a.p12",
+            "openssl pkcs12 -passin «censurado» -in a.p12",
+        ),
+        ("gpg --passphrase hunter2 -d f", "gpg --passphrase «censurado» -d f"),
+        ("app --db-password=hunter2", "app --db-password=«censurado»"),
+        (
+            "curl -d '{\"password\":\"hunter2\"}' https://x.dev",
+            "curl -d '{\"password\":\"«censurado»\"}' https://x.dev",
+        ),
+        (
+            "curl -d \"{\\\"api_key\\\": \\\"k1\\\"}\" https://x.dev",
+            "curl -d \"{\\\"api_key\\\": \\\"«censurado»\\\"}\" https://x.dev",
+        ),
+        (
+            "printf '-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF/a/b/c\n-----END PGP PRIVATE KEY BLOCK-----'",
+            "printf '«censurado:private-key»'",
+        ),
+        ("cat <<< '-----BEGIN RSA PRIVATE KEY-----\nMIIE/a/b", "cat <<< '«censurado:private-key»"),
+        (
+            "docker run -e 'POSTGRES_PASSWORD=S3cr3t!' img",
+            "docker run -e 'POSTGRES_PASSWORD=«censurado»' img",
+        ),
+        ("env \"API_TOKEN=a b\" node", "env \"API_TOKEN=«censurado»\" node"),
+        ("env 'PGPASSWORD=a b'\\''c' psql", "env 'PGPASSWORD=«censurado»' psql"),
+        ("app '--password=a b!' run", "app '--password=«censurado»' run"),
+        ("mysql -u root -p'S3cr3t!'", "mysql -u root -p«censurado»"),
+        ("mysql -u root '-pS3cr3t!'", "mysql -u root '-p«censurado»'"),
+        ("curl -u 'ana:p@ss w0rd' https://x.dev", "curl -u 'ana:«censurado»' https://x.dev"),
+        ("tool --token abc;rm -rf x", "tool --token «censurado»;rm -rf x"),
         ("echo Zx9Qw3Er7Ty1Ui5Op2As8Df4Gh6Jk0LzXcVb", "echo «censurado:entropía»"),
     ];
 
@@ -244,6 +366,10 @@ mod tests {
         "cargo test --quiet command_log::redact",
         "ls node_modules/@tauri-apps/plugin-clipboard-manager",
         "curl https://example.com/docs?page=2",
+        "gpg --passphrase-file /tmp/p -d f",
+        "git commit --author 'Ana <ana@example.com>' -m x",
+        "rsync --bypass-x a b",
+        "mysql -u root -p db",
     ];
 
     #[test]
