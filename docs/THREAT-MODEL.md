@@ -88,9 +88,10 @@ Tests, `scripts/` (local operation and installation) and `.github/` (CI) do not 
 - reached by: P1 (link text), P2 (file names and contents), P8
 - input: URLs and paths from terminal links; folder listings; file contents shown and edited.
 - invariants:
-  - I6 Links open only `http(s)` URLs or existing paths, without a shell, and anything that runs code (runnable
-    extension, executable bit, bundle) is revealed in the file manager, never opened. Enforced: `links.rs`
-    `resolve_link`, `runs_code`, `launch`.
+  - I6 Links open only `http(s)` URLs or existing paths, without a shell. Only folders and files with an allowlisted
+    document, media or source extension and no executable bit are opened; anything else (bundles, scripts with a
+    launcher, location files, aliases, no extension) is revealed in the file manager. Enforced: `links.rs`
+    `resolve_link`, `runs_code`, `OPENABLE_EXTENSIONS`, `launch`.
   - I7 File reads are bounded (listing ≤ 1000 entries, preview ≤ 1 MiB, binary detection); the editor opens only
     regular UTF-8 text files ≤ 1 MiB and saving detects concurrent changes. Enforced: `files.rs`
     `list_directory`, `read_file_preview`, `is_editable_text_file`, `write_file_content`.

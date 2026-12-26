@@ -50,30 +50,22 @@ pub enum TerminalLinkResult {
 }
 
 const MAX_LINK_BYTES: usize = 4096;
-/// Extensions that run code or install something when opened, on macOS
-/// (bundles, scripts, installers) and Linux (launchers, scripts).
-const RUNNABLE_EXTENSIONS: &[&str] = &[
-    "action",
-    "app",
-    "appimage",
-    "applescript",
-    "bash",
-    "command",
-    "desktop",
-    "jar",
-    "kext",
-    "mpkg",
-    "osax",
-    "pkg",
-    "prefpane",
-    "run",
-    "scpt",
-    "scptd",
-    "sh",
-    "terminal",
-    "tool",
-    "workflow",
-    "zsh",
+/// File types that the default application only shows or edits, never runs:
+/// documents, media and common source and config files. Anything else
+/// (bundles, scripts with a launcher, installers, location files that carry
+/// a URL, Finder aliases, files without an extension) is revealed instead.
+const OPENABLE_EXTENSIONS: &[&str] = &[
+    // Documents
+    "pdf", "txt", "md", "markdown", "rtf", "csv", "tsv", "log", "html", "htm", "docx", "xlsx",
+    "pptx", "odt", "ods", "odp", "pages", "numbers", "key", "epub", // Images
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "svg", "ico", "psd",
+    // Media
+    "mp3", "m4a", "wav", "aiff", "flac", "ogg", "mp4", "m4v", "mov", "webm", "mkv", "avi",
+    // Data and config
+    "json", "jsonl", "yaml", "yml", "toml", "xml", "ini", "conf", "cfg", "lock", "env", "sql",
+    "diff", "patch", // Source code
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "css", "scss", "sass", "less", "go",
+    "java", "kt", "swift", "c", "h", "cc", "cpp", "hpp", "m", "mm", "cs", "dart", "zig",
 ];
 
 /// Resolves the text of a link printed in a pane whose folder is `cwd`.
@@ -257,12 +249,15 @@ fn percent_decode(text: &str) -> Option<String> {
 }
 
 fn runs_code(path: &Path) -> bool {
-    let runnable_extension =
+    if path.is_dir() {
+        // A folder with an extension is a bundle (`.app`, `.prefPane`...).
+        return path.extension().is_some();
+    }
+    let openable =
         path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| {
-            RUNNABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+            OPENABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
         });
-    // A folder with an extension is a bundle (`.app`, `.prefPane`...).
-    runnable_extension || (path.is_dir() && path.extension().is_some()) || is_executable_file(path)
+    !openable || is_executable_file(path)
 }
 
 #[cfg(unix)]
@@ -459,6 +454,20 @@ mod tests {
         assert_eq!(resolve("run.command"), Some(LinkTarget::Reveal(directory.join("run.command"))));
         assert_eq!(resolve("setup.pkg"), Some(LinkTarget::Reveal(directory.join("setup.pkg"))));
         assert_eq!(resolve("src/main.rs"), open(directory.join("src/main.rs")));
+        assert_eq!(resolve("src"), open(directory.join("src")));
+
+        // Only known document types open; location files, launcher scripts
+        // and files without an extension (Finder aliases) are revealed.
+        for name in ["report.PDF", "photo.png", "notes.txt", "page.html", "data.csv"] {
+            fs::write(directory.join(name), "").expect("file");
+            assert_eq!(resolve(name), open(directory.join(name)), "{name}");
+        }
+        for name in
+            ["site.webloc", "a.inetloc", "b.fileloc", "x.url", "tool.py", "t.rb", "Alias", "m.docm"]
+        {
+            fs::write(directory.join(name), "").expect("file");
+            assert_eq!(resolve(name), Some(LinkTarget::Reveal(directory.join(name))), "{name}");
+        }
 
         fs::remove_dir_all(directory).expect("cleanup");
     }
